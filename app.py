@@ -13,25 +13,30 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PySide6.QtCore import (Qt, QObject, Signal, QSettings, QSize, QTimer, QPointF, QRectF, QRect,
-                            QLockFile, QDir, QFileSystemWatcher)
-from PySide6.QtGui import (QImage, QPixmap, QPainter, QPageSize, QAction, QIcon, QPen, QColor, QBrush,
+                            QLockFile, QDir, QFileSystemWatcher, QItemSelectionModel)
+from PySide6.QtGui import (QImage, QPixmap, QPainter, QPageSize, QAction, QIcon, QPen, QColor, QBrush, QDrag,
                            QPainterPath, QPolygonF, QKeySequence, QShortcut, QFont)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtPrintSupport import QPrinter, QPrintDialog, QPrinterInfo
-from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLayout,
                                QPushButton, QLabel, QFileDialog, QMessageBox, QComboBox, QCheckBox, QSlider,
                                QDoubleSpinBox, QProgressBar, QSplitter, QStatusBar, QDialog, QListWidget,
                                QListWidgetItem, QAbstractItemView, QMenu, QFrame, QSizePolicy, QToolButton)
 
 import engine
 from engine import (Settings, SourcePage, PageResult, collect_files, iter_pages, process_page, detect_document,
-                    compose_sheets, render_sheet, save_pdf_sheets, build_document, LAYOUTS, SUPPORTED, fitz)
+                    compose_sheets, free_spot, save_pdf_sheets, build_document, LAYOUTS, SUPPORTED, fitz)
 
 VERSION = '1.7.1'
 APP_NAME = 'AI Toner Saver ' + VERSION
 APP_DIR = Path(__file__).resolve().parent
-MODES = ['automatico', 'delicato', 'massimo', 'originale']
+ICON_FILE = APP_DIR / 'icona.ico'
+MODES =['automatico', 'delicato', 'massimo', 'originale']
 MODE_LABELS = ['Automatico intelligente', 'Delicato (firme/timbri)', 'Massimo risparmio', 'Originale']
+CUSTOM_SIZE = 'personalizzata'
+PAGE_SIZES = [('Automatica (segue l\'impaginazione)', None), ('Scontrino stretto · 58 mm', 58.),
+              ('Scontrino largo · 80 mm', 80.), ('Tessera · 85,6 mm', 85.6), ('A6 · 105 mm', 105.),
+              ('A5 · 148 mm', 148.), ('Personalizzata', CUSTOM_SIZE)]
 
 
 
@@ -115,6 +120,9 @@ class PageItem:
     rotation: int = 0               # quarti di giro in senso orario
     mode: str | None = None         # modalita' solo per questa pagina
     include: bool | None = None     # None = decide il programma (pagine vuote escluse)
+    print_width: float | None = None  # larghezza di stampa in mm; None = segue l'impaginazione
+    free_pos: tuple | None = None   # posizione scelta sull'anteprima: x, y in punti, foglio orizzontale
+    join_prev: bool = False         # sullo stesso foglio della pagina precedente
     result: PageResult | None = None
     detection: object = None
     version: int = 0
@@ -140,12 +148,122 @@ class Bridge(QObject):
 
 # --------------------------------------------------------------------------- viste
 
+class ElidedLabel(QLabel):
+    """Testo su una riga che si accorcia con «…»: non allarga mai la finestra. Testo intero nel suggerimento."""
+
+    def __init__(self, text=''):
+        super().__init__()
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setText(text)
+
+    def setText(self, text):
+        self.full_text = text
+        self.setToolTip(text)
+        self._elide()
+
+    def _elide(self):
+        super().setText(self.fontMetrics().elidedText(self.full_text, Qt.TextElideMode.ElideRight, max(self.width(), 10)))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._elide()
+
+
+class FlowLayout(QLayout):
+    """Comandi in fila che vanno a capo quando la finestra e' stretta."""
+    GAP = 8
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setContentsMargins(0, 0, 0, 0)
+        self.entries = []
+
+    def addItem(self, item):
+        self.entries.append(item)
+
+    def count(self):
+        return len(self.entries)
+
+    def itemAt(self, index):
+        return self.entries[index] if 0 <= index < len(self.entries) else None
+
+    def takeAt(self, index):
+        return self.entries.pop(index) if 0 <= index < len(self.entries) else None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._arrange(QRect(0, 0, width, 0), False)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._arrange(rect, True)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        size = QSize(0, 0)
+        for item in self.entries:
+            if not item.isEmpty():
+                size = size.expandedTo(item.minimumSize())
+        return size
+
+    def _arrange(self, rect, apply):
+        lines, line, used = [], [], 0
+        for item in self.entries:
+            if item.isEmpty():
+                continue
+            w = item.sizeHint().width()
+            if line and used + self.GAP + w > rect.width():
+                lines.append(line)
+                line, used = [], 0
+            used += (self.GAP if line else 0) + w
+            line.append(item)
+        if line:
+            lines.append(line)
+        y = rect.y()
+        for line in lines:
+            height = max(item.sizeHint().height() for item in line)
+            x = rect.x()
+            for item in line:
+                hint = item.sizeHint()
+                if apply:
+                    item.setGeometry(QRect(x, y + (height - hint.height()) // 2, min(hint.width(), rect.width()), hint.height()))
+                x += hint.width() + self.GAP
+            y += height + self.GAP
+        return max(0, y - rect.y() - (self.GAP if lines else 0))
+
+
+def together(*widgets):
+    """Etichetta e comando restano sulla stessa riga anche quando i comandi vanno a capo."""
+    box = QWidget()
+    layout = QHBoxLayout(box)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(6)
+    for widget in widgets:
+        layout.addWidget(widget)
+    return box
+
+
+def flow_row(parent_layout):
+    box = QWidget()
+    flow = FlowLayout(box)
+    parent_layout.addWidget(box)
+    return flow
+
+
 class ImageView(QLabel):
     def __init__(self, hint):
         super().__init__(hint)
         self.setObjectName('panel')
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setMinimumSize(240, 300)
+        self.setMinimumSize(200, 160)
         self.setWordWrap(True)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self._pix = None
@@ -182,6 +300,295 @@ class ImageView(QLabel):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._refresh()
+
+
+PAGE_MIME = 'application/x-qabstractitemmodeldatalist'
+
+
+class PageList(QListWidget):
+    """Elenco pagine: si riordina trascinando e le righe si possono portare sul foglio."""
+    drag_began = Signal(object)        # la pagina mostrata prima di prendere la riga
+    drag_ended = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.shown_before_press = None
+
+    def mousePressEvent(self, event):
+        current = self.currentItem()
+        self.shown_before_press = current.data(Qt.ItemDataRole.UserRole) if current is not None else None
+        super().mousePressEvent(event)
+
+    def startDrag(self, supported_actions):
+        # Come il trascinamento standard, ma qui non si cancella mai una riga: il riordino interno
+        # lo fa gia' QListWidget, e un rilascio sul foglio non deve togliere la pagina dall'elenco.
+        indexes = self.selectedIndexes()
+        if not indexes:
+            return
+        drag = QDrag(self)
+        drag.setMimeData(self.model().mimeData(indexes))
+        icon = self.currentItem().icon() if self.currentItem() is not None else QIcon()
+        if not icon.isNull():
+            drag.setPixmap(icon.pixmap(self.iconSize()))
+        self.drag_began.emit(self.shown_before_press)
+        try:
+            drag.exec(Qt.DropAction.MoveAction)
+        finally:
+            self.drag_ended.emit()
+
+
+class SheetView(QWidget):
+    """Il foglio A4 che verra' stampato: le pagine si spostano e si ridimensionano col mouse."""
+    changed = Signal(int, float, float, float, float)     # pagina, nuovo rettangolo in punti
+    page_clicked = Signal(int)
+    page_dropped = Signal(float, float)                   # riga dell'elenco rilasciata qui, in punti
+    page_deleted = Signal(int)
+    HANDLE = 11
+    MIN_SIDE = 10 * engine.MM
+
+    def __init__(self, hint):
+        super().__init__()
+        self.setMinimumSize(200, 160)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.setMouseTracking(True)
+        self.setAcceptDrops(True)
+        self.hint = hint
+        self.sheet = None
+        self.current = None
+        self.editable = False
+        self.pixmaps = {}
+        self.drag = None
+        self.drop_hover = False
+        self.mark_hover = False
+
+    def dragEnterEvent(self, event):
+        if self.editable and self.sheet is not None and event.mimeData().hasFormat(PAGE_MIME):
+            self.drop_hover = True
+            event.acceptProposedAction()
+            self.update()
+
+    def dragMoveEvent(self, event):
+        event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event):
+        self.drop_hover = False
+        self.update()
+
+    def dropEvent(self, event):
+        self.drop_hover = False
+        if self.editable and self.sheet is not None and event.mimeData().hasFormat(PAGE_MIME):
+            event.acceptProposedAction()
+            self.page_dropped.emit(*self._to_sheet(event.position()))
+        self.update()
+
+    def clear_sheet(self, text=None):
+        self.sheet, self.drag = None, None
+        self.pixmaps = {}
+        self.hint_now = text or self.hint
+        self.update()
+
+    def set_sheet(self, sheet, images, current, editable=True):
+        self.sheet, self.current, self.editable, self.drag = sheet, current, editable, None
+        self.page_images = images
+        cache = {}
+        for p in sheet.items:
+            key = (id(images[p.index]), p.rotate)
+            cached = self.pixmaps.get(key)
+            if cached is None:
+                gray = images[p.index] if not p.rotate else np.ascontiguousarray(np.rot90(images[p.index], -1))
+                cached = (images[p.index], gray_pixmap(gray)[0])   # l'immagine tenuta qui rende stabile l'id
+            cache[key] = cached
+        self.pixmaps = cache
+        self.update()
+
+    def _geometry(self):
+        sheet_w, sheet_h = self.sheet.size
+        scale = min((self.width() - 16) / sheet_w, (self.height() - 16) / sheet_h)
+        return scale, (self.width() - sheet_w * scale) / 2, (self.height() - sheet_h * scale) / 2
+
+    def _to_view(self, rect):
+        s, ox, oy = self._geometry()
+        return QRectF(ox + rect[0] * s, oy + rect[1] * s, (rect[2] - rect[0]) * s, (rect[3] - rect[1]) * s)
+
+    def _to_sheet(self, pos):
+        s, ox, oy = self._geometry()
+        return (pos.x() - ox) / s, (pos.y() - oy) / s
+
+    def _rect_of(self, placement):
+        if self.drag is not None and self.drag['index'] == placement.index:
+            return self.drag['rect']
+        return placement.rect
+
+    def _placement(self, index):
+        return next((p for p in self.sheet.items if p.index == index), None) if self.sheet else None
+
+    def _delete_mark(self):
+        """Centro della ✕ sulla pagina selezionata; niente ✕ se la pagina e' troppo piccola a video."""
+        current = self._placement(self.current)
+        if current is None or not self.editable or self.drag is not None:
+            return None
+        view = self._to_view(current.rect)
+        # Sopra la pagina, a meta': non copre il contenuto ne' gli angoli. Se sopra non c'e' posto, appena dentro.
+        y = view.top() - 14 if view.top() >= 26 else view.top() + 14
+        return QPointF(view.center().x(), y)
+
+    def _on_delete_mark(self, pos):
+        mark = self._delete_mark()
+        if mark is None:
+            return False
+        d = mark - pos
+        return d.x() * d.x() + d.y() * d.y() <= 13 * 13
+
+    def _corner_at(self, pos):
+        """Angolo della pagina corrente sotto il mouse: (destra, basso) oppure None."""
+        current = self._placement(self.current)
+        if current is None:
+            return None
+        view = self._to_view(current.rect)
+        for right in (False, True):
+            for low in (False, True):
+                corner = QPointF(view.right() if right else view.left(), view.bottom() if low else view.top())
+                if (corner - pos).manhattanLength() <= self.HANDLE * 1.5:
+                    return right, low
+        return None
+
+    def _page_at(self, pos):
+        for p in reversed(self.sheet.items):
+            if self._to_view(p.rect).contains(pos):
+                return p
+        return None
+
+    def mousePressEvent(self, event):
+        if not self.editable or self.sheet is None or event.button() != Qt.MouseButton.LeftButton:
+            return
+        pos = event.position()
+        if self._on_delete_mark(pos):
+            self.page_deleted.emit(self.current)
+            return
+        corner = self._corner_at(pos)
+        if corner is not None:
+            p = self._placement(self.current)
+            x0, y0, x1, y1 = p.rect
+            self.drag = {'index': p.index, 'corner': corner, 'rect': p.rect, 'moved': False, 'press': pos,
+                         'anchor': (x0 if corner[0] else x1, y0 if corner[1] else y1)}
+            return
+        page = self._page_at(pos)
+        if page is None:
+            return
+        index = page.index
+        if index != self.current:
+            self.page_clicked.emit(index)       # ridisegna la vista: la pagina va ripresa dopo
+            page = self._placement(index)
+            if page is None:
+                return
+            self.current = index
+        self.drag = {'index': index, 'corner': None, 'rect': page.rect, 'moved': False, 'press': pos,
+                     'start': self._to_sheet(pos), 'origin': page.rect}
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def mouseMoveEvent(self, event):
+        pos = event.position()
+        if self.drag is None:
+            if self.editable and self.sheet is not None:
+                corner = self._corner_at(pos)
+                on_mark = self._on_delete_mark(pos)
+                if on_mark != self.mark_hover:
+                    self.mark_hover = on_mark
+                    self.setToolTip('Elimina questa pagina (Canc) · Ctrl+Z per annullare' if on_mark else '')
+                    self.update()
+                if on_mark:
+                    self.setCursor(Qt.CursorShape.PointingHandCursor)
+                elif corner is not None:
+                    self.setCursor(Qt.CursorShape.SizeFDiagCursor if corner[0] == corner[1]
+                                   else Qt.CursorShape.SizeBDiagCursor)
+                else:
+                    self.setCursor(Qt.CursorShape.OpenHandCursor if self._page_at(pos) is not None
+                                   else Qt.CursorShape.ArrowCursor)
+            return
+        if not self.drag['moved'] and (pos - self.drag['press']).manhattanLength() < 4:
+            return
+        self.drag['moved'] = True
+        x, y = self._to_sheet(pos)
+        self.drag['rect'] = self._resized(x, y) if self.drag['corner'] is not None else self._moved(x, y)
+        self.update()
+
+    def _moved(self, x, y):
+        x0, y0, x1, y1 = self.drag['origin']
+        sx, sy = self.drag['start']
+        return engine._inside_sheet(x0 + x - sx, y0 + y - sy, x1 - x0, y1 - y0, self.sheet)
+
+    def _resized(self, x, y):
+        """Ridimensiona dall'angolo preso, con l'opposto fermo e le proporzioni intatte."""
+        p = self._placement(self.drag['index'])
+        ax, ay = self.drag['anchor']
+        right, low = self.drag['corner']
+        ratio = (p.rect[2] - p.rect[0]) / (p.rect[3] - p.rect[1])
+        sheet_w, sheet_h = self.sheet.size
+        safe = engine.SAFE_MM * engine.MM
+        room_w = sheet_w - safe - ax if right else ax - safe
+        room_h = sheet_h - safe - ay if low else ay - safe
+        w = max(x - ax if right else ax - x, (y - ay if low else ay - y) * ratio)
+        w = max(self.MIN_SIDE, min(w, room_w, room_h * ratio))
+        h = w / ratio
+        x0, y0 = ax if right else ax - w, ay if low else ay - h
+        return (x0, y0, x0 + w, y0 + h)
+
+    def mouseReleaseEvent(self, event):
+        drag, self.drag = self.drag, None
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        if drag is not None and drag['moved']:
+            self.changed.emit(drag['index'], *drag['rect'])
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.setPen(QPen(QColor('#2f3e56')))
+        painter.setBrush(QBrush(QColor('#152036')))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 8, 8)
+        if self.sheet is None:
+            painter.setPen(QColor('#8fa3c0'))
+            painter.drawText(self.rect().adjusted(12, 12, -12, -12),
+                             int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
+                             getattr(self, 'hint_now', self.hint))
+            painter.end()
+            return
+        s, ox, oy = self._geometry()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(QColor('white')))
+        painter.drawRect(QRectF(ox, oy, self.sheet.size[0] * s, self.sheet.size[1] * s))
+        for p in self.sheet.items:
+            cached = self.pixmaps.get((id(self.page_images[p.index]), p.rotate))
+            if cached is not None:
+                painter.drawPixmap(self._to_view(self._rect_of(p)), cached[1], QRectF(cached[1].rect()))
+        if self.editable:
+            for p in self.sheet.items:
+                view = self._to_view(self._rect_of(p))
+                selected = p.index == self.current
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor('#2563eb' if selected else '#93a7c4'), 2 if selected else 1,
+                                    Qt.PenStyle.SolidLine if selected else Qt.PenStyle.DashLine))
+                painter.drawRect(view)
+                if selected:
+                    painter.setPen(QPen(QColor('white'), 1))
+                    painter.setBrush(QBrush(QColor('#2563eb')))
+                    for corner in (view.topLeft(), view.topRight(), view.bottomLeft(), view.bottomRight()):
+                        painter.drawRect(QRectF(corner.x() - 5, corner.y() - 5, 10, 10))
+        mark = self._delete_mark()
+        if mark is not None:
+            radius = 12 if self.mark_hover else 10
+            painter.setPen(QPen(QColor('white'), 1.5))
+            painter.setBrush(QBrush(QColor('#b91c1c' if self.mark_hover else '#dc2626')))
+            painter.drawEllipse(mark, radius, radius)
+            painter.setPen(QPen(QColor('white'), 2.2))
+            painter.drawLine(mark + QPointF(-4, -4), mark + QPointF(4, 4))
+            painter.drawLine(mark + QPointF(-4, 4), mark + QPointF(4, -4))
+        if self.drop_hover:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor('#22c55e'), 3, Qt.PenStyle.DashLine))
+            painter.drawRect(QRectF(ox, oy, self.sheet.size[0] * s, self.sheet.size[1] * s))
+        painter.end()
 
 
 class CornerCanvas(QWidget):
@@ -328,7 +735,6 @@ class MainWindow(QMainWindow):
     def __init__(self, initial=None):
         super().__init__()
         self.setWindowTitle(APP_NAME)
-        self.resize(1400, 880)
         self.setAcceptDrops(True)
         self.stored = make_settings()
         self.items: dict[int, PageItem] = {}
@@ -350,8 +756,17 @@ class MainWindow(QMainWindow):
         self.load_errors = []
         self.sheets = []
         self.sheet_items = []
+        self.size_synced_uid = None
+        self.pinned_uid = None            # mentre si trascina una riga, il foglio mostrato resta fermo
+        self.pending_drop = None
+        self.undo_stack = []
+        self.undo_key = None
+        self.reload_order = None
+        self.reload_row = 0
+        self.shown_sheet = None
         self._make_ui()
-        self.reprocess_timer = QTimer(self, singleShot=True, interval=350, timeout=self.reprocess_all)
+        self._fit_to_screen()
+        self.reprocess_timer =QTimer(self, singleShot=True, interval=350, timeout=self.reprocess_all)
         self.recompose_timer = QTimer(self, singleShot=True, interval=250, timeout=self.recompose)
         self.watch_timer = QTimer(self, interval=2000, timeout=self.scan_watch_folder)
         self.watcher = QFileSystemWatcher(self)
@@ -362,6 +777,13 @@ class MainWindow(QMainWindow):
             self.add_paths(initial)
 
     # ---------------------------------------------------------------- interfaccia
+    def _fit_to_screen(self):
+        """All'apertura la finestra sta tutta nello schermo, qualunque sia la risoluzione."""
+        area = QApplication.primaryScreen().availableGeometry()
+        width, height = min(1400, area.width() - 16), min(880, area.height() - 40)   # 40: barra del titolo
+        self.resize(width, height)
+        self.move(area.x() + (area.width() - width) // 2, area.y() + max(0, (area.height() - height - 32) // 2))
+
     def _make_ui(self):
         root = QWidget()
         self.setCentralWidget(root)
@@ -374,81 +796,69 @@ class MainWindow(QMainWindow):
                        + (' <span style="color:#86efac;font-size:10pt">portatile</span>' if PORTABLE_DIR else ''))
         title.setStyleSheet('font-size: 17pt; font-weight: 700; color: #f0f6ff;')
         head.addWidget(title)
-        sub = QLabel('Trascina qui PDF, foto o intere cartelle: scontorno, pulizia e impaginazione sono automatici.')
+        sub = ElidedLabel('Trascina qui PDF, foto o intere cartelle: scontorno, pulizia e impaginazione sono automatici.')
         sub.setStyleSheet('color:#93a7c4; padding-left: 14px;')
         head.addWidget(sub, 1)
         main.addLayout(head)
 
-        row = QHBoxLayout()
-        main.addLayout(row)
+        row = flow_row(main)
         self.open_btn = self._button('📂 Aggiungi file', self.select_files, row)
         self.folder_btn = self._button('🗂 Aggiungi cartella', self.select_folder, row, 'ghost')
         self.clear_btn = self._button('🧹 Svuota', self.clear_all, row, 'ghost')
-        row.addSpacing(14)
+        self.undo_btn = self._button('↩ Annulla', self.undo, row, 'ghost')
+        self.undo_btn.setToolTip('Annulla l\'ultima modifica (Ctrl+Z).')
+        self.undo_btn.setEnabled(False)
         self.corners_btn = self._button('📐 Bordi…', self.edit_corners, row, 'ghost')
         self.rot_l_btn = self._button('⟲', lambda: self.rotate_selected(-1), row, 'ghost')
         self.rot_r_btn = self._button('⟳', lambda: self.rotate_selected(1), row, 'ghost')
-        self.remove_btn = self._button('🗑 Togli pagina', self.remove_selected, row, 'ghost')
         self.rot_l_btn.setToolTip('Ruota a sinistra (Ctrl+L)')
         self.rot_r_btn.setToolTip('Ruota a destra (Ctrl+R)')
-        row.addStretch(1)
         self.save_btn = self._button('💾 Salva PDF', self.export_pdf, row, 'good')
         self.print_btn = self._button('🖨 Stampa', self.print_pages, row, 'good')
 
-        settings = QHBoxLayout()
-        main.addLayout(settings)
-        settings.addWidget(QLabel('Modalità:'))
+        settings = flow_row(main)
         self.mode = QComboBox()
         self.mode.addItems(MODE_LABELS)
         self.mode.setCurrentIndex(int(self.stored.value('mode', 0)))
-        settings.addWidget(self.mode)
-        settings.addWidget(QLabel('Intensità:'))
+        settings.addWidget(together(QLabel('Modalità:'), self.mode))
         self.strength = QSlider(Qt.Orientation.Horizontal)
         self.strength.setRange(0, 100)
         self.strength.setValue(int(self.stored.value('strength', 65)))
         self.strength.setFixedWidth(120)
-        settings.addWidget(self.strength)
         self.intensity = QLabel(f'{self.strength.value()}%')
         self.intensity.setFixedWidth(36)
-        settings.addWidget(self.intensity)
+        settings.addWidget(together(QLabel('Intensità:'), self.strength, self.intensity))
         self.crop_document = self._check('Scontorno automatico', 'crop', True, settings)
         self.straighten = self._check('Raddrizza', 'straighten', True, settings)
         self.clean_edges = self._check('Pulisci bordi', 'edges', True, settings)
         self.lighten = self._check('Schiarisci zone piene', 'lighten', True, settings,
                                    'Alleggerisce l\'interno di fasce nere, foto e riquadri pieni: il testo resta intatto.')
         self.skip_blank = self._check('Salta pagine vuote', 'skipblank', True, settings)
-        settings.addWidget(QLabel('Risoluzione PDF:'))
         self.dpi = QComboBox()
         self.dpi.addItems(['200', '250', '300'])
         self.dpi.setCurrentText(str(self.stored.value('dpi', '250')))
-        settings.addWidget(self.dpi)
-        settings.addStretch(1)
+        settings.addWidget(together(QLabel('Risoluzione PDF:'), self.dpi))
 
-        layout_row = QHBoxLayout()
-        main.addLayout(layout_row)
-        layout_row.addWidget(QLabel('Impaginazione A4:'))
+        layout_row = flow_row(main)
         self.layout_mode = QComboBox()
         self.layout_keys = list(LAYOUTS)
         self.layout_mode.addItems(list(LAYOUTS.values()))
         self.layout_mode.setCurrentIndex(int(self.stored.value('layout', 0)))
         self.layout_mode.setToolTip('Automatica: i documenti riempiono il foglio (verticale o orizzontale), '
                                     'le tessere vengono stampate a grandezza reale e raggruppate fronte/retro.')
-        layout_row.addWidget(self.layout_mode)
-        self.width_label = QLabel('Larghezza:')
-        layout_row.addWidget(self.width_label)
+        layout_row.addWidget(together(QLabel('Impaginazione A4:'), self.layout_mode))
         self.content_width = QDoubleSpinBox()
         self.content_width.setRange(10, 196)
         self.content_width.setDecimals(1)
         self.content_width.setSuffix(' mm')
         self.content_width.setValue(float(self.stored.value('width', 85.6)))
-        layout_row.addWidget(self.content_width)
-        layout_row.addWidget(QLabel('Margine:'))
+        self.width_group = together(QLabel('Larghezza:'), self.content_width)
+        layout_row.addWidget(self.width_group)
         self.margin = QDoubleSpinBox()
         self.margin.setRange(3, 25)
         self.margin.setSuffix(' mm')
         self.margin.setValue(float(self.stored.value('margin', 7)))
-        layout_row.addWidget(self.margin)
-        layout_row.addSpacing(20)
+        layout_row.addWidget(together(QLabel('Margine:'), self.margin))
         self.watch_check = QCheckBox('Cartella automatica')
         self.watch_check.setToolTip('Ogni PDF o foto copiato in questa cartella viene pulito e salvato da solo '
                                     'nella sottocartella "Puliti".')
@@ -457,13 +867,13 @@ class MainWindow(QMainWindow):
         self.watch_label.setStyleSheet('color:#93a7c4')
         layout_row.addWidget(self.watch_label)
         self.watch_btn = self._button('Scegli…', self.choose_watch_folder, layout_row, 'ghost')
-        layout_row.addStretch(1)
 
         self.banner = QWidget()
         bl = QHBoxLayout(self.banner)
         bl.setContentsMargins(0, 0, 0, 0)
         self.banner_label = QLabel('')
         self.banner_label.setObjectName('banner')
+        self.banner_label.setWordWrap(True)
         bl.addWidget(self.banner_label, 1)
         self.banner_btn = self._button('Controlla ora', self.review_next, bl, 'warn')
         self.banner.hide()
@@ -474,9 +884,12 @@ class MainWindow(QMainWindow):
         left = QWidget()
         lv = QVBoxLayout(left)
         lv.setContentsMargins(0, 0, 0, 0)
-        lv.addWidget(QLabel('PAGINE  (trascina per riordinare, spunta = da stampare)'))
-        self.page_list = QListWidget()
+        lv.addWidget(ElidedLabel('PAGINE  (trascina per riordinare, spunta = da stampare)'))
+        self.page_list = PageList()
+        self.page_list.drag_began.connect(self.on_list_drag_began)
+        self.page_list.drag_ended.connect(self.on_list_drag_ended)
         self.page_list.setIconSize(QSize(72, 96))
+        self.page_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.page_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.page_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.page_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -491,7 +904,7 @@ class MainWindow(QMainWindow):
         mid = QWidget()
         mv = QVBoxLayout(mid)
         mv.setContentsMargins(0, 0, 0, 0)
-        self.before_title = QLabel('ORIGINALE  (in verde il bordo trovato)')
+        self.before_title = ElidedLabel('ORIGINALE  (in verde il bordo trovato)')
         mv.addWidget(self.before_title)
         self.before = ImageView('Trascina qui i tuoi file\n\nPDF · JPG · PNG · TIFF · WEBP · cartelle intere\n\n'
                                 'oppure usa «Aggiungi file»')
@@ -501,21 +914,74 @@ class MainWindow(QMainWindow):
         right = QWidget()
         rv = QVBoxLayout(right)
         rv.setContentsMargins(0, 0, 0, 0)
-        self.after_title = QLabel('FOGLIO A4 CHE VERRÀ STAMPATO')
-        rv.addWidget(self.after_title)
-        self.after = ImageView('Qui apparirà il foglio A4 pulito')
+        self.after_title = ElidedLabel('FOGLIO A4 CHE VERRÀ STAMPATO')
+        title_row = QHBoxLayout()
+        self.prev_sheet_btn = self._button('◀', lambda: self._goto_sheet(-1), title_row, 'ghost')
+        self.next_sheet_btn = self._button('▶', lambda: self._goto_sheet(1), title_row, 'ghost')
+        for button, tip in ((self.prev_sheet_btn, 'Foglio precedente'), (self.next_sheet_btn, 'Foglio successivo')):
+            button.setToolTip(tip)
+            button.setFixedWidth(34)
+        title_row.addWidget(self.after_title, 1)
+        rv.addLayout(title_row)
+        size_row = flow_row(rv)
+        self.page_size = QComboBox()
+        self.page_size.addItems([label for label, _ in PAGE_SIZES])
+        self.page_size.setToolTip('Vale per le pagine selezionate: la larghezza sul foglio, l\'altezza segue in '
+                                  'proporzione. Le pagine piccole consecutive stanno sullo stesso foglio.')
+        size_row.addWidget(together(QLabel('Stampa:'), self.page_size))
+        self.page_width = QDoubleSpinBox()
+        self.page_width.setRange(10, 291)
+        self.page_width.setDecimals(1)
+        self.page_width.setSuffix(' mm')
+        self.page_width.setValue(float(self.stored.value('page_width', 100)))
+        self.page_width.hide()
+        size_row.addWidget(self.page_width)
+        self.join_btn = QPushButton('🔗 Unisci alla precedente')
+        self.join_btn.setObjectName('ghost')
+        self.join_btn.setCheckable(True)
+        self.join_btn.setToolTip('Porta questa pagina sul foglio della pagina precedente, nel primo spazio libero.')
+        self.join_btn.toggled.connect(self.on_join)
+        size_row.addWidget(self.join_btn)
+        self.dup_btn = self._button('📄 Duplica', self.duplicate_selected, size_row, 'ghost')
+        self.dup_btn.setToolTip('Crea una copia della pagina sullo stesso foglio (Ctrl+D).')
+        self.remove_btn = self._button('🗑 Elimina', self.remove_selected, size_row, 'ghost')
+        self.remove_btn.setToolTip('Toglie la pagina selezionata (Canc). Il file originale non viene toccato.')
+        self.add_btn = QPushButton('➕ Aggiungi qui')
+        self.add_btn.setObjectName('ghost')
+        self.add_btn.setToolTip('Scegli una delle pagine importate e portala su questo foglio.')
+        self.add_menu = QMenu(self)
+        self.add_menu.aboutToShow.connect(self.fill_add_menu)
+        self.add_btn.setMenu(self.add_menu)
+        size_row.addWidget(self.add_btn)
+        hint = ElidedLabel('Trascina per spostare · tira un angolo per la misura · trascina qui una pagina dall\'elenco '
+                           'per aggiungerla')
+        hint.setStyleSheet('color:#93a7c4; font-size: 9pt')
+        rv.addWidget(hint)
+        self.after = SheetView('Qui apparirà il foglio A4 pulito')
+        self.after.changed.connect(self.on_sheet_edit)
+        self.after.page_clicked.connect(self.on_sheet_click)
+        self.after.page_dropped.connect(self.on_sheet_drop)
+        self.after.page_deleted.connect(self.on_sheet_delete)
         rv.addWidget(self.after, 1)
         splitter.addWidget(right)
-        splitter.setSizes([300, 540, 540])
+        splitter.setStretchFactor(0, 0)      # chi si allarga e' soprattutto il foglio da comporre
+        splitter.setStretchFactor(1, 2)
+        splitter.setStretchFactor(2, 3)
+        splitter.setSizes([230, 400, 770])
 
         bottom = QHBoxLayout()
         self.progress = QProgressBar()
         self.progress.setMaximumWidth(320)
         self.progress.setValue(0)
         bottom.addWidget(self.progress)
-        self.summary = QLabel('')
+        self.summary = ElidedLabel('')
         self.summary.setStyleSheet('color:#86efac;font-weight:600')
         bottom.addWidget(self.summary, 1)
+        credit = QLabel('Developed by Vincenzo Ciccarelli | '
+                        '<a href="https://bitnbit.com" style="color:#60a5fa">BITNBIT.COM</a>')
+        credit.setStyleSheet('color:#93a7c4; font-size: 9pt')
+        credit.setOpenExternalLinks(True)
+        bottom.addWidget(credit)
         main.addLayout(bottom)
         note = QLabel('Verifica sempre nell\'anteprima numeri, firme, timbri e testi piccoli. La copertura indicata '
                       'è una stima sull\'immagine, non una misura del toner. I PDF esportati sono immagini.')
@@ -534,6 +1000,8 @@ class MainWindow(QMainWindow):
         self.layout_mode.currentIndexChanged.connect(self.layout_changed)
         self.content_width.valueChanged.connect(self.layout_changed)
         self.margin.valueChanged.connect(self.layout_changed)
+        self.page_size.currentIndexChanged.connect(self.on_page_size)
+        self.page_width.valueChanged.connect(self.on_page_width)
         self.watch_check.toggled.connect(self.toggle_watch)
 
         QShortcut(QKeySequence(QKeySequence.StandardKey.Open), self, self.select_files)
@@ -543,6 +1011,8 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence('Ctrl+L'), self, lambda: self.rotate_selected(-1))
         QShortcut(QKeySequence('Ctrl+R'), self, lambda: self.rotate_selected(1))
         QShortcut(QKeySequence('Ctrl+B'), self, self.edit_corners)
+        QShortcut(QKeySequence('Ctrl+D'), self, self.duplicate_selected)
+        QShortcut(QKeySequence(QKeySequence.StandardKey.Undo), self, self.undo)
         self.layout_changed(store=False)
         self._enable()
 
@@ -567,8 +1037,11 @@ class MainWindow(QMainWindow):
         has = self.page_list.count() > 0
         ready = any(self._included(it) for it in self.items.values())
         selected = self.current_item() is not None
-        for b in (self.corners_btn, self.rot_l_btn, self.rot_r_btn, self.remove_btn):
+        for b in (self.corners_btn, self.rot_l_btn, self.rot_r_btn, self.remove_btn, self.page_size, self.page_width):
             b.setEnabled(selected)
+        placed = selected and self.current_item().result is not None
+        self.dup_btn.setEnabled(placed)
+        self.add_btn.setEnabled(placed)
         self.clear_btn.setEnabled(has)
         self.save_btn.setEnabled(ready and self.pending == 0 and not self.loading)
         self.print_btn.setEnabled(ready and self.pending == 0 and not self.loading)
@@ -588,6 +1061,7 @@ class MainWindow(QMainWindow):
         s.setValue('layout', self.layout_mode.currentIndex())
         s.setValue('width', self.content_width.value())
         s.setValue('margin', self.margin.value())
+        s.setValue('page_width', self.page_width.value())
         for box in (self.crop_document, self.straighten, self.clean_edges, self.lighten, self.skip_blank):
             s.setValue(box.property('key'), box.isChecked())
 
@@ -598,11 +1072,297 @@ class MainWindow(QMainWindow):
 
     def layout_changed(self, *args, store=True):
         key = self.layout_keys[self.layout_mode.currentIndex()]
-        self.content_width.setVisible(key == 'larghezza')
-        self.width_label.setVisible(key == 'larghezza')
+        self.width_group.setVisible(key == 'larghezza')
         if store:
             self.store_settings()
         self.recompose()
+
+    def on_page_size(self, index):
+        value = PAGE_SIZES[index][1]
+        custom = value == CUSTOM_SIZE
+        self._remember()
+        self.page_width.setVisible(custom)
+        self._set_print_width(self.page_width.value() if custom else value)
+
+    def on_page_width(self, value):
+        self.stored.setValue('page_width', value)
+        if PAGE_SIZES[self.page_size.currentIndex()][1] == CUSTOM_SIZE:
+            self._remember('larghezza')       # una sola voce per tutte le cifre digitate
+            self._set_print_width(value)
+
+    def _set_print_width(self, width):
+        for item in self.selected_items():
+            item.print_width = width
+            if width is None:            # Automatica: si annulla anche la composizione a mano
+                item.free_pos, item.join_prev = None, False
+            self._update_row(self._row_of(item.uid))
+        self.recompose_timer.start()
+
+    def on_sheet_edit(self, index, x0, y0, x1, y1):
+        """Pagina spostata o ridimensionata col mouse sull'anteprima."""
+        if index >= len(self.sheet_items):
+            return
+        self._remember()
+        item = self.sheet_items[index]
+        placement = self.after._placement(index)
+        side = (y1 - y0) if placement is not None and placement.rotate else (x1 - x0)
+        item.print_width = side / engine.MM
+        item.free_pos = (x0, y0, self.after.sheet.landscape)
+        self.size_synced_uid = None      # il menu deve mostrare la nuova larghezza
+        self._update_row(self._row_of(item.uid))
+        self.recompose()
+
+    def on_sheet_delete(self, index):
+        if index < len(self.sheet_items):
+            self._remember()
+            self._remove_uids([self.sheet_items[index].uid])
+            self.statusBar().showMessage('Pagina eliminata. Ctrl+Z per annullare.', 6000)
+
+    # ---------------------------------------------------------------- annulla
+    def _state(self):
+        rows = [self.items[self._uid(r)] for r in range(self.page_list.count())]
+        return [self._item_state(it) for it in rows]
+
+    @staticmethod
+    def _item_state(it):
+        return (it, it.corners, it.rotation, it.mode, it.include, it.print_width, it.free_pos, it.join_prev)
+
+    def _remember(self, key=None):
+        """Da chiamare prima di una modifica. Con la stessa key piu' modifiche di fila sono una voce sola."""
+        if key is not None and key == self.undo_key:
+            return
+        self.undo_key = key
+        current = self.current_item()
+        self.undo_stack.append((self._state(), current.uid if current is not None else None))
+        del self.undo_stack[:-30]
+        self.undo_btn.setEnabled(True)
+
+    def undo(self):
+        if not self.undo_stack:
+            return
+        rows, current_uid = self.undo_stack.pop()
+        self.undo_key = None
+        keep = {row[0].uid for row in rows}
+        for uid, item in self.items.items():
+            if uid not in keep:
+                item.version += 1000         # i risultati in arrivo per le pagine tolte vanno ignorati
+        self.page_list.blockSignals(True)
+        self.page_list.clear()
+        self.page_list.blockSignals(False)
+        self.items = {}
+        redo = []
+        for item, corners, rotation, mode, include, width, free_pos, join_prev in rows:
+            if item.result is None or corners != item.corners or rotation != item.rotation or mode != item.mode:
+                redo.append(item)
+            item.corners, item.rotation, item.mode, item.include = corners, rotation, mode, include
+            item.print_width, item.free_pos, item.join_prev = width, free_pos, join_prev
+            self.items[item.uid] = item
+            self._insert_row(item, self.page_list.count())
+        for item in redo:
+            self.submit(item)
+        self.undo_btn.setEnabled(bool(self.undo_stack))
+        self.size_synced_uid = None
+        target = self.items.get(current_uid) or next(iter(self.items.values()), None)
+        if target is not None:
+            self._select(target)
+        self.recompose()
+        self._update_banner()
+        self.statusBar().showMessage('Modifica annullata.', 4000)
+
+    def _goto_sheet(self, delta):
+        if self.shown_sheet is None:
+            return
+        n = self.shown_sheet + delta
+        if 0 <= n < len(self.sheets):
+            self._select(self.sheet_items[self.sheets[n].items[0].index])
+
+    def on_sheet_click(self, index):
+        if index < len(self.sheet_items):
+            row = self._row_of(self.sheet_items[index].uid)
+            self.page_list.setCurrentRow(row, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+
+    def on_join(self, on):
+        item = self.current_item()
+        if item is None or not any(it is item for it in self.sheet_items):
+            return
+        self._remember()
+        if on:
+            self._join(item)
+        else:
+            item.join_prev, item.free_pos = False, None
+        self.size_synced_uid = None
+        self._update_row(self._row_of(item.uid))
+        self.recompose()
+
+    def _join(self, item):
+        """Porta la pagina sul foglio della precedente; se non c'e' posto, il foglio si ridispone a griglia."""
+        items = self.ordered_included()
+        index = next((i for i, it in enumerate(items) if it is item), 0)
+        if index == 0:
+            return
+        item.join_prev, item.free_pos = False, None
+        sheets = self.make_sheets(items)
+        mine = next(p for s in sheets for p in s.items if p.index == index)
+        target = next(s for s in sheets if any(p.index == index - 1 for p in s.items))
+        others = engine.Sheet(target.landscape, [p for p in target.items if p.index != index])
+        size = lambda p: ((p.rect[3] - p.rect[1], p.rect[2] - p.rect[0]) if p.rotate
+                          else (p.rect[2] - p.rect[0], p.rect[3] - p.rect[1]))
+        w, h = size(mine)
+        x, y, width = free_spot(others, w, h)
+        item.join_prev = True
+        if width >= w * .6 and (x, y) != (engine.SAFE_MM * engine.MM,) * 2:
+            item.free_pos, item.print_width = (x, y, target.landscape), width / engine.MM
+            return True
+        group = others.items + [mine]
+        for p, (x, y, width) in zip(group, engine.grid_spots(target, [size(p) for p in group])):
+            items[p.index].free_pos = (x, y, target.landscape)
+            items[p.index].print_width = width / engine.MM
+            self._update_row(self._row_of(items[p.index].uid))
+        return False
+
+    def on_list_drag_began(self, shown_uid):
+        self.pending_drop = None
+        self._remember()                     # vale sia per il riordino sia per il rilascio sul foglio
+        self.pinned_uid = shown_uid if shown_uid in self.items else None
+        self.show_current()
+
+    def on_sheet_drop(self, x, y):
+        # Si esegue a trascinamento finito: durante il trascinamento l'elenco non va modificato.
+        self.pending_drop = (x, y)
+
+    def on_list_drag_ended(self):
+        target = self.items.get(self.pinned_uid) or self.current_item()
+        drop, self.pending_drop = self.pending_drop, None
+        self.pinned_uid = None
+        if drop is not None and target is not None:
+            pages = [it for it in self.selected_items() if it.result is not None]
+            for page in pages:
+                self.add_to_sheet(page, target, drop if len(pages) == 1 else None)
+        if self.undo_stack and self.undo_stack[-1][0] == self._state():    # non e' cambiato nulla
+            self.undo_stack.pop()
+            self.undo_btn.setEnabled(bool(self.undo_stack))
+        self.show_current()
+
+    def _copy_page(self, item, after_row):
+        """Nuova pagina indipendente dallo stesso originale, nella riga dopo after_row."""
+        copy = PageItem(self.next_uid, item.src, corners=item.corners, rotation=item.rotation, mode=item.mode,
+                        include=True, print_width=item.print_width, result=item.result, detection=item.detection,
+                        dpi=item.dpi)
+        self.next_uid += 1
+        self.items[copy.uid] = copy
+        self._insert_row(copy, after_row + 1)
+        if self.pending or copy.result is None:     # c'e' un'elaborazione in corso: la copia non resta indietro
+            self.submit(copy)
+        return copy
+
+    def _select(self, item):
+        self.page_list.setCurrentRow(self._row_of(item.uid), QItemSelectionModel.SelectionFlag.ClearAndSelect)
+
+    def duplicate_selected(self):
+        last = None
+        pages = [it for it in self.selected_items() if it.result is not None]
+        if pages:
+            self._remember()
+        for item in pages:
+            copy = self._copy_page(item, self._row_of(item.uid))
+            self._join(copy)
+            self._update_row(self._row_of(copy.uid))
+            last = copy
+        if last is not None:
+            self.size_synced_uid = None
+            self._select(last)
+            self.recompose()
+
+    def _sheet_mates(self, item):
+        """Le pagine sullo stesso foglio di item (lei compresa)."""
+        items = self.ordered_included()
+        index = next((i for i, it in enumerate(items) if it is item), None)
+        if index is None:
+            return [item]
+        sheet = next(s for s in self.make_sheets(items) if any(p.index == index for p in s.items))
+        return [items[p.index] for p in sheet.items]
+
+    def fill_add_menu(self):
+        self.add_menu.clear()
+        current = self.current_item()
+        if current is None:
+            return
+        mates = self._sheet_mates(current)
+        for row in range(self.page_list.count()):
+            other = self.items[self._uid(row)]
+            if other.result is None:
+                continue
+            here = any(m is other for m in mates)
+            label = other.name + (f' · pag. {other.src.number}' if other.src.number > 1 else '')
+            self.add_menu.addAction(self.page_list.item(row).icon(), label + (' (altra copia)' if here else ''),
+                                    lambda o=other: (self._remember(), self.add_to_sheet(o)))
+
+    def add_to_sheet(self, other, target=None, center=None):
+        """Una pagina importata va sul foglio di target; se ci sta gia', se ne aggiunge una copia.
+
+        center: punto del foglio dove centrarla (rilascio col mouse), se c'e' posto.
+        """
+        current = target or self.current_item()
+        if current is None or other.result is None:
+            return
+        mates = self._sheet_mates(current)
+        last_row = max(self._row_of(m.uid) for m in mates)
+        if any(m is other for m in mates):
+            other = self._copy_page(other, last_row)
+        else:
+            self._release_joined({other.uid})
+            row = self._row_of(other.uid)
+            self.page_list.blockSignals(True)
+            widget = self.page_list.takeItem(row)
+            self.page_list.insertItem(last_row if row < last_row else last_row + 1, widget)
+            self.page_list.blockSignals(False)
+            other.include, other.free_pos = True, None
+        if self._join(other) and center is not None:
+            h, w = other.result.image.shape
+            width = other.print_width * engine.MM
+            other.free_pos = (center[0] - width / 2, center[1] - width * h / w / 2, other.free_pos[2])
+        self._update_row(self._row_of(other.uid))
+        self.size_synced_uid = None
+        self._select(other)
+        self.recompose()
+
+    def _release_joined(self, uids):
+        """Se se ne va la prima pagina di un foglio, la successiva non deve finire sul foglio prima."""
+        head_gone = False
+        for row in range(self.page_list.count()):
+            item = self.items[self._uid(row)]
+            if item.uid in uids:
+                head_gone = head_gone or not item.join_prev
+            else:
+                if head_gone and item.join_prev:
+                    item.join_prev = False
+                head_gone = False
+
+    def _sync_join(self, item):
+        index = next((i for i, it in enumerate(self.sheet_items) if it is item), None)
+        self.join_btn.blockSignals(True)
+        self.join_btn.setChecked(bool(item is not None and item.join_prev))
+        self.join_btn.blockSignals(False)
+        self.join_btn.setEnabled(index is not None and index > 0)
+
+    def _sync_page_size(self, item):
+        """Mostra la dimensione della pagina corrente; va fatto solo quando si cambia pagina."""
+        uid = item.uid if item is not None else None
+        if uid == self.size_synced_uid:
+            return
+        self.size_synced_uid = uid
+        self.undo_key = None
+        width = item.print_width if item is not None else None
+        index = next((i for i, (_, v) in enumerate(PAGE_SIZES) if v == width), len(PAGE_SIZES) - 1)
+        custom = PAGE_SIZES[index][1] == CUSTOM_SIZE
+        for widget in (self.page_size, self.page_width):
+            widget.blockSignals(True)
+        self.page_size.setCurrentIndex(index)
+        if custom:
+            self.page_width.setValue(width)
+        for widget in (self.page_size, self.page_width):
+            widget.blockSignals(False)
+        self.page_width.setVisible(custom)
 
     def on_skip_blank(self, *args):
         self.store_settings()
@@ -680,23 +1440,30 @@ class MainWindow(QMainWindow):
 
     def on_page_loaded(self, payload):
         page, restore = payload
-        item = PageItem(self.next_uid, page)
-        self.next_uid += 1
-        old = restore.get((page.source.lower(), page.number))
-        if old:
-            item.corners, item.rotation, item.mode, item.include = old
-        self.items[item.uid] = item
+        # Una rilettura restituisce una pagina sola: le sue copie si ricreano dagli stati salvati.
+        for old in restore.get((page.source.lower(), page.number)) or [None]:
+            item = PageItem(self.next_uid, page)
+            self.next_uid += 1
+            if old:
+                item.corners, item.rotation, item.mode, item.include, item.print_width, item.free_pos, \
+                    item.join_prev = old
+            self.items[item.uid] = item
+            self._insert_row(item, self.page_list.count())
+            for rows, _current in self.undo_stack:    # annullare non deve far sparire cio' che si importa dopo
+                rows.append(self._item_state(item))
+            self.submit(item)
+        if self.page_list.currentRow() < 0:
+            self.page_list.setCurrentRow(0)
+
+    def _insert_row(self, item, position):
         row = QListWidgetItem()
         row.setData(Qt.ItemDataRole.UserRole, item.uid)
         row.setFlags(row.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsDragEnabled)
         row.setSizeHint(QSize(240, 108))
         self.page_list.blockSignals(True)
-        self.page_list.addItem(row)
+        self.page_list.insertItem(position, row)
         self.page_list.blockSignals(False)
-        self._update_row(self.page_list.count() - 1)
-        if self.page_list.currentRow() < 0:
-            self.page_list.setCurrentRow(0)
-        self.submit(item)
+        self._update_row(position)
 
     def on_load_error(self, path, message):
         self.load_errors.append(f'{Path(path).name}: {message}')
@@ -709,19 +1476,51 @@ class MainWindow(QMainWindow):
         if self.load_errors:
             QMessageBox.warning(self, 'Alcuni file non sono stati letti', '\n'.join(self.load_errors[:15]))
             self.load_errors = []
+        if self.reload_order is not None:
+            self._restore_order()
         self._progress()
         self._enable()
+
+    def _restore_order(self):
+        """Dopo una rilettura ogni pagina torna al suo posto: la composizione dipende dall'ordine."""
+        order, self.reload_order = self.reload_order, None
+        rows = [self._uid(r) for r in range(self.page_list.count())]
+        pools = {}
+        for uid in rows:
+            pools.setdefault(self.items[uid].key, []).append(uid)
+        wanted = []
+        for kind, value in order:
+            if kind == 'pagina' and value in self.items:
+                wanted.append(value)
+            elif kind == 'riletta' and pools.get(value):
+                wanted.append(pools[value].pop(0))
+        wanted += [uid for uid in rows if uid not in set(wanted)]
+        self.page_list.blockSignals(True)
+        widgets = {self._uid(0): self.page_list.takeItem(0) for _ in rows}
+        for uid in wanted:
+            self.page_list.addItem(widgets[uid])
+        self.page_list.blockSignals(False)
+        if wanted:
+            self.page_list.setCurrentRow(min(self.reload_row, len(wanted) - 1),
+                                         QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        self.recompose()
 
     def reload_sources(self, sources):
         keep = {}
         dpi_now = int(self.dpi.currentText())
+        self.undo_stack.clear()               # le pagine rilette sostituiscono quelle in memoria
+        self.undo_btn.setEnabled(False)
+        self.reload_row = max(0, self.page_list.currentRow())
+        self.reload_order = [('riletta', self.items[u].key) if self.items[u].src.source in sources else ('pagina', u)
+                             for u in [self._uid(r) for r in range(self.page_list.count())]]
         for uid in [self._uid(r) for r in range(self.page_list.count())]:
             it = self.items[uid]
             if it.src.source in sources:
                 corners = it.corners
                 if corners is not None and getattr(it, 'dpi', None):
                     corners = [(x * dpi_now / it.dpi, y * dpi_now / it.dpi) for x, y in corners]
-                keep[it.key] = (corners, it.rotation, it.mode, it.include)
+                keep.setdefault(it.key, []).append((corners, it.rotation, it.mode, it.include, it.print_width,
+                                                    it.free_pos, it.join_prev))
         self._remove_uids([u for u, it in self.items.items() if it.src.source in sources])
         self.add_paths(sources, restore=keep)
 
@@ -854,6 +1653,8 @@ class MainWindow(QMainWindow):
                 extra.append(MODE_LABELS[MODES.index(item.mode)].split(' (')[0].lower())
             if item.rotation % 4:
                 extra.append(f'ruotata {90 * (item.rotation % 4)}°')
+            if item.print_width is not None:
+                extra.append(f'{item.print_width:.1f} mm'.replace('.0 mm', ' mm').replace('.', ','))
             lines.append(' · '.join(extra))
             thumb = res.image
             h, w = thumb.shape
@@ -876,6 +1677,7 @@ class MainWindow(QMainWindow):
             return
         checked = widget.checkState() == Qt.CheckState.Checked
         if checked != self._included(item):
+            self._remember()
             item.include = checked
             self.recompose()
             self._enable()
@@ -895,21 +1697,30 @@ class MainWindow(QMainWindow):
         for key, label in zip(MODES, MODE_LABELS):
             sub.addAction(label, lambda k=key: self.set_mode_selected(k))
         menu.addSeparator()
+        menu.addAction('📄 Duplica sullo stesso foglio', self.duplicate_selected)
         menu.addAction('🗑 Togli dall\'elenco', self.remove_selected)
         menu.exec(self.page_list.mapToGlobal(pos))
 
     def rotate_selected(self, quarter):
+        if self.selected_items():
+            self._remember()
         for item in self.selected_items():
             item.rotation = (item.rotation + quarter) % 4
+            if quarter % 2 and item.print_width is not None and item.result is not None:
+                h, w = item.result.image.shape      # stessa scala: la larghezza diventa la vecchia altezza
+                item.print_width = item.print_width * h / w
+                self.size_synced_uid = None
             self.submit(item)
             self._update_row(self._row_of(item.uid))
 
     def set_mode_selected(self, mode):
+        self._remember()
         for item in self.selected_items():
             item.mode = mode
             self.submit(item)
 
     def reset_selected(self):
+        self._remember()
         for item in self.selected_items():
             item.corners = None
             self.submit(item)
@@ -917,10 +1728,13 @@ class MainWindow(QMainWindow):
     def remove_selected(self):
         items = self.selected_items()
         if items:
+            self._remember()
             self._remove_uids([it.uid for it in items])
+            self.statusBar().showMessage('Pagina eliminata. Ctrl+Z per annullare.', 6000)
 
     def _remove_uids(self, uids):
         uids = set(uids)
+        self._release_joined(uids)
         self.page_list.blockSignals(True)
         for row in reversed(range(self.page_list.count())):
             if self._uid(row) in uids:
@@ -936,10 +1750,12 @@ class MainWindow(QMainWindow):
         self._enable()
 
     def clear_all(self):
+        if self.items:
+            self._remember()
         self._remove_uids(list(self.items))
         self.loaded_sources.clear()
         self.before.set_array(None)
-        self.after.set_array(None)
+        self.after.clear_sheet()
         self.summary.setText('')
         self._progress()
 
@@ -949,6 +1765,7 @@ class MainWindow(QMainWindow):
             return
         editor = CornerEditor(item, self)
         if editor.exec() == QDialog.DialogCode.Accepted:
+            self._remember()
             item.corners = editor.corners()
             item.include = None if item.include is False else item.include
             self.submit(item)
@@ -958,7 +1775,7 @@ class MainWindow(QMainWindow):
         for row in range(self.page_list.count()):
             item = self.items[self._uid(row)]
             if item.result is not None and item.result.crop == 'verifica':
-                self.page_list.setCurrentRow(row)
+                self.page_list.setCurrentRow(row, QItemSelectionModel.SelectionFlag.ClearAndSelect)
                 self.edit_corners()
                 return
 
@@ -985,8 +1802,24 @@ class MainWindow(QMainWindow):
 
     def make_sheets(self, items):
         layout, width, margin = self.layout_params()
+        joined = self._effective_joined(items)
         return compose_sheets([it.result.image.shape for it in items], layout, width, margin,
-                              [it.result.card for it in items])
+                              [it.result.card for it in items], [it.print_width for it in items],
+                              [it.free_pos for it in items], [joined.get(it.uid, False) for it in items])
+
+    def _effective_joined(self, items):
+        """Unioni valide per questo gruppo: se la prima pagina di un foglio manca (esclusa, o di un altro
+        file nel salvataggio per file), le successive restano insieme ma non finiscono sul foglio prima."""
+        members = {it.uid for it in items}
+        joined, head_missing = {}, False
+        for row in range(self.page_list.count()):
+            item = self.items[self._uid(row)]
+            if item.uid in members:
+                joined[item.uid] = item.join_prev and not head_missing
+                head_missing = False
+            elif not item.join_prev:
+                head_missing = True
+        return joined
 
     def recompose(self):
         self.sheet_items = self.ordered_included()
@@ -995,10 +1828,11 @@ class MainWindow(QMainWindow):
             before = np.mean([it.result.before for it in self.sheet_items])
             after = np.mean([it.result.after for it in self.sheet_items])
             excluded = sum(1 for it in self.items.values() if it.result is not None and not self._included(it))
-            text = f'{len(self.sheet_items)} pagine → {len(self.sheets)} fogli A4   ·   copertura stimata ' \
-                   f'{before:.1f}% → {after:.1f}%'
+            pages, sheets = len(self.sheet_items), len(self.sheets)
+            text = f'{pages} pagin{"a" if pages == 1 else "e"} → {sheets} fogl{"io" if sheets == 1 else "i"} A4' \
+                   f'   ·   copertura stimata {before:.1f}% → {after:.1f}%'.replace('.', ',')
             if excluded:
-                text += f'   ·   {excluded} escluse'
+                text += f'   ·   {excluded} esclus{"a" if excluded == 1 else "e"}'
             self.summary.setText(text)
         else:
             self.summary.setText('')
@@ -1006,11 +1840,16 @@ class MainWindow(QMainWindow):
         self._enable()
 
     def show_current(self):
-        item = self.current_item()
+        item = self.items.get(self.pinned_uid) or self.current_item()
+        self._sync_page_size(item)
         self._enable()
+        self._sync_join(item)
+        self.shown_sheet = None
+        self.prev_sheet_btn.setEnabled(False)
+        self.next_sheet_btn.setEnabled(False)
         if item is None:
             self.before.set_array(None)
-            self.after.set_array(None)
+            self.after.clear_sheet()
             return
         res = item.result
         corners, color = None, '#22c55e'
@@ -1023,20 +1862,32 @@ class MainWindow(QMainWindow):
         self.before_title.setText(f'ORIGINALE · {item.name}' + (f' · pag. {item.src.number}' if item.src.number > 1 else '')
                                   + (f'   —   {res.crop_text}' if res else ''))
         if res is None:
-            self.after.set_array(None)
-            self.after.setText('Elaborazione in corso…')
+            self.after.clear_sheet('Elaborazione in corso…')
             return
         index = next((i for i, s in enumerate(self.sheet_items) if s is item), None)
         if index is None:
-            preview = compose_sheets([res.image.shape], 'adatta', *self.layout_params()[1:])[0]
-            self.after.set_array(render_sheet(preview, [res.image], 140))
+            preview = compose_sheets([res.image.shape], 'adatta', *self.layout_params()[1:], None,
+                                     [item.print_width])[0]
+            self.after.set_sheet(preview, [res.image], 0, editable=False)
             self.after_title.setText('ESCLUSA DALLA STAMPA (spunta la pagina per includerla)')
             return
         for n, sheet in enumerate(self.sheets):
             if any(p.index == index for p in sheet.items):
-                self.after.set_array(render_sheet(sheet, [it.result.image for it in self.sheet_items], 140))
+                self.after.set_sheet(sheet, [it.result.image for it in self.sheet_items], index)
+                x0, y0, x1, y1 = next(p.rect for p in sheet.items if p.index == index)
+                width_mm, height_mm = (x1 - x0) / engine.MM, (y1 - y0) / engine.MM
+                reduced = item.print_width is not None and width_mm < item.print_width - .5
+                rects = [p.rect for p in sheet.items]
+                overlap = any(min(a[2], b[2]) - max(a[0], b[0]) > engine.MM and min(a[3], b[3]) - max(a[1], b[1]) > engine.MM
+                              for i, a in enumerate(rects) for b in rects[i + 1:])
                 self.after_title.setText(f'FOGLIO A4 {n + 1} DI {len(self.sheets)}'
-                                         + ('  · orizzontale' if sheet.landscape else ''))
+                                         + ('  · orizzontale' if sheet.landscape else '')
+                                         + f'  · pagina {width_mm:.0f} × {height_mm:.0f} mm'
+                                         + ('  · ⚠ pagine sovrapposte' if overlap else '')
+                                         + ('  · ridotta per entrare nel foglio' if reduced else ''))
+                self.shown_sheet = n
+                self.prev_sheet_btn.setEnabled(n > 0)
+                self.next_sheet_btn.setEnabled(n + 1 < len(self.sheets))
                 break
 
     # ---------------------------------------------------------------- uscita
@@ -1123,6 +1974,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, 'Stampante non valida', 'Installa/configura la stampante in Windows e riprova.')
             return
         self.stored.setValue('printer', printer.printerName())
+        # Il foglio contiene gia' i suoi margini: si disegna sulla carta intera, cosi' i millimetri
+        # restano veri (sull'area stampabile uscirebbe ridotto e spostato).
+        printer.setFullPage(True)
         sheets = self.make_sheets(items)
         document = build_document(sheets, [it.result.image for it in items])
         try:
@@ -1140,7 +1994,7 @@ class MainWindow(QMainWindow):
                     arr = np.ascontiguousarray(arr)
                     img = QImage(arr.data, arr.shape[1], arr.shape[0], arr.strides[0],
                                  QImage.Format.Format_Grayscale8).copy()
-                    rect = printer.pageRect(QPrinter.Unit.DevicePixel)
+                    rect = printer.paperRect(QPrinter.Unit.DevicePixel)
                     fit = img.size().scaled(rect.size().toSize(), Qt.AspectRatioMode.KeepAspectRatio)
                     left = rect.x() + (rect.width() - fit.width()) / 2
                     top = rect.y() + (rect.height() - fit.height()) / 2
@@ -1301,8 +2155,14 @@ def send_to_running(paths, attempts=1):
 def main():
     sys.excepthook = excepthook
     args = [a for a in sys.argv[1:] if a.strip()]
+    try:      # senza questo la barra delle applicazioni mostra l'icona di Python
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('BITNBIT.AITonerSaver')
+    except (AttributeError, OSError):
+        pass
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    app.setWindowIcon(QIcon(str(ICON_FILE)))
     app.setStyleSheet(STYLE)
     # Un solo programma aperto: i file scelti da Esplora risorse (anche molti insieme) arrivano
     # tutti nella stessa finestra.

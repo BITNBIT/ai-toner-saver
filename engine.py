@@ -25,6 +25,7 @@ CARD_W_MM, CARD_H_MM = 85.6, 53.98
 A4_W_PT = 595.2756
 A4_H_PT = 841.8898
 MM = 72 / 25.4
+SAFE_MM = 3.                   # distanza minima dal bordo del foglio per le pagine messe a mano
 
 
 @dataclass(frozen=True)
@@ -404,7 +405,10 @@ def crop_paper(gray, color_small=None):
 # --------------------------------------------------------------------------- pulizia
 
 def _deskew(gray):
-    """Raddrizzamento lieve; evita rotazioni speculative del documento."""
+    """Raddrizzamento lieve; evita rotazioni speculative del documento.
+
+    Restituisce (immagine, maschera degli angoli scoperti dalla rotazione oppure None).
+    """
     # Profilo delle righe: quando il testo e' dritto le righe sono nette e il profilo
     # orizzontale ha salti molto forti. Si prova un ventaglio di angoli su un'immagine ridotta.
     scale = min(1., 900. / max(gray.shape))
@@ -412,7 +416,7 @@ def _deskew(gray):
     binary = cv2.adaptiveThreshold(small, 1, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 25, 15)
     ink = float(binary.mean())
     if not .004 < ink < .30:
-        return gray
+        return gray, None
     sh, sw = binary.shape
     center = (sw / 2, sh / 2)
 
@@ -429,11 +433,15 @@ def _deskew(gray):
     fine[best] = coarse[best]
     median = max(fine, key=fine.get)
     if abs(median) < 0.35 or abs(median) > 6 or fine[median] < base * 1.12:
-        return gray
+        return gray, None
     h, w = gray.shape
     matrix = cv2.getRotationMatrix2D((w/2, h/2), median, 1.0)
-    return cv2.warpAffine(gray, matrix, (w, h), flags=cv2.INTER_CUBIC,
-                          borderMode=cv2.BORDER_CONSTANT, borderValue=255)
+    # Angoli scoperti: si prolunga la carta. Se fossero bianchi, su una foto (carta grigia) la stima
+    # del fondo salirebbe e la carta vicina diventerebbe "inchiostro": linee nere lungo i bordi.
+    rotated = cv2.warpAffine(gray, matrix, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    outside = cv2.warpAffine(np.zeros((h, w), np.uint8), matrix, (w, h), flags=cv2.INTER_NEAREST,
+                             borderMode=cv2.BORDER_CONSTANT, borderValue=255)
+    return rotated, cv2.dilate(outside, np.ones((5, 5), np.uint8)) > 0
 
 
 def _background(gray):
@@ -528,8 +536,9 @@ def optimize(gray: np.ndarray, settings: Settings, info: dict | None = None):
     if settings.mode == 'originale':
         return gray.copy()
     gray = np.ascontiguousarray(gray, dtype=np.uint8)
+    uncovered = None
     if settings.straighten:
-        gray = _deskew(gray)
+        gray, uncovered = _deskew(gray)
     if not settings.remove_background:
         return gray
     bg = _background(gray)
@@ -556,6 +565,8 @@ def optimize(gray: np.ndarray, settings: Settings, info: dict | None = None):
     if settings.lighten_solids and settings.mode != 'delicato':
         amount = (.35 if settings.mode == 'automatico' else .55) * (.4 + .6 * strength / 100.)
         result = _lighten_solid_areas(result, amount)
+    if uncovered is not None:
+        result[uncovered] = 255          # fuori dal documento originale non si stampa nulla
     if settings.clean_outer_edges:
         result = clear_photographic_edge_shadows(result)
     return result
@@ -728,8 +739,107 @@ def _card_entry(index, shape):
     return (index, long_side, long_side * h / w) if w >= h else (index, long_side * w / h, long_side)
 
 
-def compose_sheets(shapes, layout='auto', width_mm=85.6, margin_mm=7., cards=None):
-    """shapes: lista di (altezza, larghezza) delle pagine pulite, nell'ordine di stampa."""
+def _width_entry(index, shape, width_mm):
+    h, w = shape
+    width = max(1., width_mm) * MM
+    return (index, width, width * h / w)
+
+
+def _inside_sheet(x, y, w, h, sheet):
+    """Tiene un rettangolo dentro il foglio, lasciando il minimo che una stampante puo' stampare."""
+    sheet_w, sheet_h = sheet.size
+    safe = SAFE_MM * MM
+    f = min(1., (sheet_w - 2*safe) / w, (sheet_h - 2*safe) / h)
+    w, h = w * f, h * f
+    x, y = min(max(x, safe), sheet_w - safe - w), min(max(y, safe), sheet_h - safe - h)
+    return (x, y, x + w, y + h)
+
+
+def free_spot(sheet, w, h):
+    """Dove mettere su un foglio gia' occupato una pagina w x h (punti): (x, y, larghezza)."""
+    sheet_w, sheet_h = sheet.size
+    safe, gap = SAFE_MM * MM, 4 * MM
+    right = max((p.rect[2] for p in sheet.items), default=safe - gap) + gap
+    below = max((p.rect[3] for p in sheet.items), default=safe - gap) + gap
+    top = min((p.rect[1] for p in sheet.items), default=safe)
+    left = min((p.rect[0] for p in sheet.items), default=safe)
+    boxes = [(right, top, sheet_w - safe - right, sheet_h - safe - top),
+             (left, below, sheet_w - safe - left, sheet_h - safe - below)]
+    scale = lambda b: min(1., b[2] / w, b[3] / h) if min(b[2], b[3]) > 0 else 0.
+    best = max(boxes, key=scale)
+    f = scale(best)
+    if f * w < 10 * MM:                # non c'e' posto: si sovrappone e si sistema a mano
+        return safe, safe, w
+    return best[0], best[1], w * f
+
+
+def grid_spots(sheet, sizes):
+    """Dispone a griglia pagine (l, a in punti) su un foglio, alla scala piu' grande: [(x, y, larghezza)]."""
+    sheet_w, sheet_h = sheet.size
+    safe, gap, n = SAFE_MM * MM, 4 * MM, len(sizes)
+    best = None
+    for cols in range(1, n + 1):
+        rows = (n + cols - 1) // cols
+        cell_w = (sheet_w - 2*safe - gap * (cols - 1)) / cols
+        cell_h = (sheet_h - 2*safe - gap * (rows - 1)) / rows
+        scale = min(1., min(min(cell_w / w, cell_h / h) for w, h in sizes))
+        if best is None or scale > best[0] + 1e-6:
+            best = (scale, cols, cell_w, cell_h)
+    scale, cols, cell_w, cell_h = best
+    out = []
+    for i, (w, h) in enumerate(sizes):
+        col, row = i % cols, i // cols
+        x = safe + col * (cell_w + gap) + (cell_w - w * scale) / 2
+        y = safe + row * (cell_h + gap) + (cell_h - h * scale) / 2
+        out.append((x, y, w * scale))
+    return out
+
+
+def _apply_manual(sheets, shapes, widths, free, joined):
+    """Applica le scelte fatte a mano sull'anteprima: foglio, posizione e dimensione."""
+    owner = {p.index: s for s in sheets for p in s.items}
+    touched = []
+    for i in range(1, len(shapes)):
+        previous, current = owner[i-1], owner[i]
+        if joined[i] and current is not previous:
+            placement = next(p for p in current.items if p.index == i)
+            current.items.remove(placement)
+            previous.items.append(placement)
+            owner[i] = previous
+            touched.append(previous)
+    sheets = [s for s in sheets if s.items]
+    for sheet in sheets:
+        chosen = next((free[p.index] for p in sheet.items if free[p.index] is not None), None)
+        if chosen is not None and sheet.landscape != chosen[2]:
+            sheet.landscape = chosen[2]
+            touched.append(sheet)
+    for sheet in sheets:
+        for p in sheet.items:
+            x0, y0, x1, y1 = p.rect
+            if free[p.index] is not None:
+                h, w = shapes[p.index]
+                width = (widths[p.index] or (x1 - x0) / MM) * MM
+                p.rect = _inside_sheet(free[p.index][0], free[p.index][1], width, width * h / w, sheet)
+                p.rotate = 0
+            elif any(sheet is t for t in touched):
+                p.rect = _inside_sheet(x0, y0, x1 - x0, y1 - y0, sheet)
+    return sheets
+
+
+def compose_sheets(shapes, layout='auto', width_mm=85.6, margin_mm=7., cards=None, widths=None,
+                   free=None, joined=None):
+    """shapes: lista di (altezza, larghezza) delle pagine pulite, nell'ordine di stampa.
+
+    widths: larghezza di stampa in mm scelta per la singola pagina (None = segue l'impaginazione).
+    free: posizione scelta a mano (x, y in punti, foglio orizzontale) o None.
+    joined: True = la pagina sta sullo stesso foglio della precedente.
+    """
+    widths = widths or [None] * len(shapes)
+    sheets = _flow_sheets(shapes, layout, width_mm, margin_mm, cards, widths)
+    return _apply_manual(sheets, shapes, widths, free or [None] * len(shapes), joined or [False] * len(shapes))
+
+
+def _flow_sheets(shapes, layout, width_mm, margin_mm, cards, widths):
     margin = max(0., margin_mm) * MM
     cards = cards or [False] * len(shapes)
     sheets = []
@@ -747,36 +857,43 @@ def compose_sheets(shapes, layout='auto', width_mm=85.6, margin_mm=7., cards=Non
                          (margin, margin + cell_h + gap), (margin + cell_w + gap, margin + cell_h + gap)]
             for (cx, cy), index in zip(cells, range(start, min(start + per, len(shapes)))):
                 h, w = shapes[index]
-                tw, th, rot = _fit(w, h, cell_w, cell_h, True)
+                tw, th, rot = _fit(w, h, cell_w, cell_h, widths[index] is None)
+                if widths[index] is not None:
+                    shrink = min(1., widths[index] * MM / tw)
+                    tw, th = tw * shrink, th * shrink
                 x, y = cx + (cell_w - tw) / 2, cy + (cell_h - th) / 2
                 items.append(Placement(index, (x, y, x + tw, y + th), rot))
             sheets.append(Sheet(False, items))
         return sheets
     if layout == 'tessera':
-        return _stack([_card_entry(i, shape) for i, shape in enumerate(shapes)], margin)
+        return _stack([_width_entry(i, shape, widths[i]) if widths[i] is not None else _card_entry(i, shape)
+                       for i, shape in enumerate(shapes)], margin)
     if layout == 'larghezza':
-        width = max(1., width_mm) * MM
-        return _stack([(i, width, width * h / w) for i, (h, w) in enumerate(shapes)], margin)
-    # auto / adatta
-    pending_cards = []
+        return _stack([_width_entry(i, shape, widths[i] if widths[i] is not None else width_mm)
+                       for i, shape in enumerate(shapes)], margin)
+    # auto / adatta: le pagine a dimensione fissa consecutive condividono il foglio
+    pending = []
 
-    def flush_cards():
-        if pending_cards:
-            sheets.extend(_stack([_card_entry(i, shapes[i]) for i in pending_cards], margin))
-            pending_cards.clear()
+    def flush_fixed():
+        if pending:
+            sheets.extend(_stack(pending, margin))
+            pending.clear()
 
     for i, (h, w) in enumerate(shapes):
-        if layout == 'auto' and cards[i]:
-            pending_cards.append(i)
+        if widths[i] is not None:
+            pending.append(_width_entry(i, shapes[i], widths[i]))
             continue
-        flush_cards()
+        if layout == 'auto' and cards[i]:
+            pending.append(_card_entry(i, shapes[i]))
+            continue
+        flush_fixed()
         landscape = w > h * 1.08
         page_w, page_h = (A4_H_PT, A4_W_PT) if landscape else (A4_W_PT, A4_H_PT)
         scale = min((page_w - 2*margin) / w, (page_h - 2*margin) / h)
         tw, th = w * scale, h * scale
         x, y = (page_w - tw) / 2, (page_h - th) / 2
         sheets.append(Sheet(landscape, [Placement(i, (x, y, x + tw, y + th))]))
-    flush_cards()
+    flush_fixed()
     return sheets
 
 

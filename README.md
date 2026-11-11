@@ -1,10 +1,12 @@
-![copertina](.github/copertina.png)
+![AI Toner Saver: risparmia toner stampando PDF e foto di documenti](.github/copertina.png)
 
 # AI Toner Saver 1.7.1
 
 Pulisce PDF e foto di documenti per stampare in bianco e nero consumando meno toner:
 toglie il fondo grigio delle foto, scontorna il foglio, raddrizza e impagina in A4.
 Funziona tutto offline, sul computer. Per Windows 10/11, con qualsiasi stampante.
+
+Developed by Vincenzo Ciccarelli | [BITNBIT.COM](https://bitnbit.com)
 
 ☕ Offrimi un caffè: https://buymeacoffee.com/bitnbit · YouTube: https://www.youtube.com/@bitnbit · Sito: https://bitnbit.com
 
@@ -48,6 +50,11 @@ restano lì. Per eliminarla basta cancellare la cartella.
 - **Schiarisci zone piene**: alleggerisce l'interno di fasce nere, foto e riquadri pieni lasciando
   intatti testo e contorni (grande risparmio sui moduli con intestazioni nere).
 - **Pagine vuote** riconosciute ed escluse da sole.
+- **Componi il foglio a mano** sull'anteprima: trascina una pagina per spostarla, tira un angolo per
+  ingrandirla o rimpicciolirla. «Duplica» (Ctrl+D) ne crea una copia sullo stesso foglio e «Aggiungi a
+  qui» (o il trascinamento dall'elenco sul foglio) porta lì qualsiasi pagina importata: se manca
+  spazio il foglio si ridispone da solo. La ✕ rossa o «Elimina» tolgono la pagina; Ctrl+Z annulla.
+  Il menu «Stampa» offre scontrino 58 o 80 mm, tessera, A6, A5 o misura libera; «Automatica» annulla.
 - **Ruota** ⟲ ⟳ e modalità diversa per singola pagina (tasto destro sulla pagina).
 - **Salvataggio**: un unico PDF oppure un PDF per ogni file; i PDF in bianco e nero puro sono più leggeri.
 - **Cartella automatica**: scegli una cartella; ogni PDF o foto copiato lì dentro viene pulito e
@@ -67,7 +74,7 @@ restano lì. Per eliminarla basta cancellare la cartella.
 
 ## Scorciatoie
 Ctrl+O aggiungi file · Ctrl+S salva PDF · Ctrl+P stampa · Ctrl+B bordi ·
-Ctrl+L / Ctrl+R ruota · Canc togli pagina.
+Ctrl+L / Ctrl+R ruota · Ctrl+D duplica · Canc elimina pagina · Ctrl+Z annulla.
 
 ## Da sapere
 - Controlla sempre l'anteprima: numeri, firme, timbri e testi piccoli.

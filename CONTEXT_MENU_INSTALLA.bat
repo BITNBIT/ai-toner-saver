@@ -8,7 +8,7 @@ if exist "%~dp0runtime\pythonw.exe" set "VPYW=%~dp0runtime\pythonw.exe"
 echo Nota: questa integrazione scrive nel registro di Windows e crea due collegamenti.
 echo Se sposti la cartella, rilancia questo file. Per togliere tutto: CONTEXT_MENU_RIMUOVI.bat
 set "APP=%~dp0app.py"
-set "ICO=%SystemRoot%\System32\imageres.dll,-51"
+set "ICO=%~dp0icona.ico"
 
 rem Tasto destro su uno o piu' file (anche molti insieme: arrivano tutti nella stessa finestra).
 for %%E in (pdf jpg jpeg jfif png bmp tif tiff webp gif) do (
@@ -28,7 +28,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
  "foreach($p in @([Environment]::GetFolderPath('SendTo'), [Environment]::GetFolderPath('Desktop'))){" ^
  " $l=$s.CreateShortcut((Join-Path $p 'AI Toner Saver.lnk'));" ^
  " $l.TargetPath='%VPYW%'; $l.Arguments='\"%APP%\"'; $l.WorkingDirectory='%~dp0';" ^
- " $l.IconLocation='%SystemRoot%\System32\imageres.dll,51'; $l.Description='AI Toner Saver 1.7'; $l.Save() }"
+ " $l.IconLocation='%ICO%'; $l.Description='AI Toner Saver 1.7'; $l.Save() }"
 
 echo.
 echo Fatto. Ora puoi:
