@@ -72,6 +72,27 @@ restano lì. Per eliminarla basta cancellare la cartella.
    - collegamento sul Desktop.
    **CONTEXT_MENU_RIMUOVI.bat** toglie tutto.
 
+## Stampante virtuale (facoltativa)
+**installa_elevata.bat** (una sola volta, chiede conferma di amministratore) aggiunge nelle
+stampanti di Windows **AI Toner Saver**. Poi, da qualsiasi programma (Word, browser, Blocco note…):
+
+1. fai Stampa e scegli **AI Toner Saver**; il documento arriva nell'app, che si porta in primo
+   piano con l'anteprima (anche i .txt).
+2. controlli e modifichi le pagine come sempre.
+3. stampi il risultato sulla tua stampante vera: l'app non stampa mai da sola, confermi sempre tu.
+
+La stampante usa il driver PDF già integrato in Windows (nessun download, nessuna firma digitale)
+e una porta locale **127.0.0.1:9100**, mai in rete: se l'app è chiusa i lavori restano in coda
+in Windows e arrivano all'avvio successivo, non si perdono.
+
+Per il flusso completo attiva la **Cartella automatica** (nel pannello dell'app): i lavori
+arrivano lì e vengono puliti da soli nella sottocartella «Puliti». Senza cartella automatica i
+lavori finiscono in `stampante_ricezione` nella cartella del programma e restano in anteprima.
+
+**disinstalla_elevata.bat** rimuove stampante e porta. Limitazioni: provata su Windows 11
+(non ancora su Windows 10); il driver PDF di Windows rende il documento in un'immagine PDF, poi
+è AI Toner Saver a pulirlo.
+
 ## Scorciatoie
 Ctrl+O aggiungi file · Ctrl+S salva PDF · Ctrl+P stampa · Ctrl+B bordi ·
 Ctrl+L / Ctrl+R ruota · Ctrl+D duplica · Canc elimina pagina · Ctrl+Z annulla.
@@ -80,8 +101,8 @@ Ctrl+L / Ctrl+R ruota · Ctrl+D duplica · Canc elimina pagina · Ctrl+Z annulla
 - Controlla sempre l'anteprima: numeri, firme, timbri e testi piccoli.
 - La copertura indicata è una stima sull'immagine, non una misura del toner consumato.
 - I PDF esportati sono immagini (non testo selezionabile).
-- Non è una stampante virtuale. Non usa la scheda video né modelli di intelligenza artificiale
-  scaricati: lo scontorno e la pulizia sono algoritmi di visione artificiale.
+- Non usa la scheda video né modelli di intelligenza artificiale scaricati: lo scontorno e la
+  pulizia sono algoritmi di visione artificiale.
 - Non alterare dati e dettagli ufficiali dei documenti d'identità; un riflesso sulla foto
   non può essere ricostruito.
 - In caso di errore i dettagli sono in `errori.log` nella cartella (versione portatile) oppure in

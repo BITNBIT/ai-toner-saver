@@ -1,6 +1,7 @@
 """AI Toner Saver 1.7.1 - Windows 11 | Trascina, controlla, stampa."""
 import getpass
 import os
+import socketserver
 import sys
 import tempfile
 import threading
@@ -31,6 +32,7 @@ VERSION = '1.7.1'
 APP_NAME = 'AI Toner Saver ' + VERSION
 APP_DIR = Path(__file__).resolve().parent
 ICON_FILE = APP_DIR / 'icona.ico'
+SINK_PORT = 9100          # stampante virtuale: il driver PDF locale manda i lavori su questa porta TCP
 MODES =['automatico', 'delicato', 'massimo', 'originale']
 MODE_LABELS = ['Automatico intelligente', 'Delicato (firme/timbri)', 'Massimo risparmio', 'Originale']
 CUSTOM_SIZE = 'personalizzata'
@@ -63,6 +65,21 @@ else:
     SERVER_NAME = 'AITonerSaver17-' + getpass.getuser()
     LOG_DIR = Path(os.environ.get('LOCALAPPDATA', tempfile.gettempdir())) / 'AITonerSaver'
     LOCK_DIR = Path(tempfile.gettempdir())
+
+
+class _JobSinkHandler(socketserver.StreamRequestHandler):
+    """Un collegamento = un lavoro: riceve i byte del lavoro di stampa (PDF dal driver
+    integrato di Windows) e li consegna all'applicazione."""
+    def handle(self):
+        data = self.rfile.read()
+        if data:
+            self.server.app.receive_job(data)
+
+
+class _JobSink(socketserver.ThreadingTCPServer):
+    """Listener locale (127.0.0.1) della stampante virtuale. Solo loopback, mai in rete."""
+    allow_reuse_address = True
+    daemon_threads = True
 
 
 def make_settings():
@@ -732,6 +749,8 @@ class CornerEditor(QDialog):
 # --------------------------------------------------------------------------- finestra
 
 class MainWindow(QMainWindow):
+    job_arrived = Signal(str)          # lavoro della stampante virtuale arrivato (thread di rete)
+
     def __init__(self, initial=None):
         super().__init__()
         self.setWindowTitle(APP_NAME)
@@ -772,7 +791,9 @@ class MainWindow(QMainWindow):
         self.watcher = QFileSystemWatcher(self)
         self.watcher.directoryChanged.connect(lambda _p: self.watch_timer.start())
         self.watch_seen = {}
+        self.job_arrived.connect(self._on_job_arrived)
         self._restore_watch()
+        self.sink = self._start_job_sink()
         if initial:
             self.add_paths(initial)
 
@@ -2010,6 +2031,7 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------------- cartella automatica
     def _restore_watch(self):
         folder = str(self.stored.value('watch_folder', ''))
+        self._sink_dir = folder
         self.watch_label.setText(self._short(folder) if folder else '(nessuna cartella)')
         if folder and str(self.stored.value('watch_on', 'false')).lower() == 'true' and Path(folder).is_dir():
             self.watch_check.setChecked(True)
@@ -2023,12 +2045,39 @@ class MainWindow(QMainWindow):
                                                   start)
         if folder:
             self.stored.setValue('watch_folder', folder)
+            self._sink_dir = folder
             self.watch_label.setText(self._short(folder))
             if self.watch_check.isChecked():
                 self.toggle_watch(False)
                 self.toggle_watch(True)
             else:
                 self.watch_check.setChecked(True)
+
+    # ---------------------------------------------------------------- stampante virtuale
+    def _start_job_sink(self):
+        """La stampante 'AI Toner Saver' (driver PDF integrato di Windows) manda i lavori
+        su 127.0.0.1:9100; qui li raccoglie un listener locale dentro l'app."""
+        try:
+            sink = _JobSink(('127.0.0.1', SINK_PORT), _JobSinkHandler)
+        except OSError as exc:
+            self._log(f'Stampante virtuale: porta {SINK_PORT} non disponibile ({exc})')
+            return None
+        sink.app = self
+        threading.Thread(target=sink.serve_forever, daemon=True).start()
+        return sink
+
+    def receive_job(self, data):
+        """Salva un lavoro della stampante virtuale nella cartella automatica.
+        Chiamato dal thread di rete: solo file e log, niente GUI."""
+        folder = getattr(self, '_sink_dir', '')
+        out_dir = Path(folder) if folder and Path(folder).is_dir() else APP_DIR / 'stampante_ricezione'
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = self._unique(out_dir / (time.strftime('stampante_%Y%m%d_%H%M%S') + '.pdf'))
+        tmp = target.with_name(target.stem + '.tmp')
+        tmp.write_bytes(data)
+        os.replace(tmp, target)
+        self._log(f'Stampante virtuale: lavoro ricevuto {target.name} ({len(data)} byte)')
+        self.job_arrived.emit(str(target))
 
     def toggle_watch(self, on):
         folder = str(self.stored.value('watch_folder', ''))
@@ -2117,7 +2166,22 @@ class MainWindow(QMainWindow):
         if paths:
             self.add_paths(paths)
 
+    def _on_job_arrived(self, path):
+        """Lavoro della stampante virtuale arrivato: finestra in primo piano e lavoro
+        in anteprima. Se la cartella automatica e' attiva, il file lo gestisce lei."""
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        folder = str(self.stored.value('watch_folder', ''))
+        gestita = (self.watch_check.isChecked() and folder and Path(folder).is_dir()
+                   and str(Path(path).parent).casefold() == str(Path(folder)).casefold())
+        if not gestita:
+            self.add_paths([path])
+
     def closeEvent(self, event):
+        if getattr(self, 'sink', None) is not None:
+            self.sink.shutdown()
         self.store_settings()
         self.pool.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)

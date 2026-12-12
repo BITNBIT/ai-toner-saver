@@ -8,14 +8,14 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps, ImageSequence
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageSequence
 
 try:
     import pymupdf as fitz
 except ImportError:  # versioni vecchie di PyMuPDF
     import fitz
 
-SUPPORTED = {'.pdf', '.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff', '.webp', '.gif', '.jfif'}
+SUPPORTED = {'.pdf', '.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff', '.webp', '.gif', '.jfif', '.txt'}
 MAX_PHOTO_SIDE = 6000          # oltre non serve alla stampa e rallenta tutto
 DETECT_SIDE = 1000             # lato massimo usato per lo scontorno automatico
 AUTO_CONFIDENCE = 0.55         # sotto questa soglia lo scontorno viene solo proposto
@@ -128,6 +128,52 @@ def iter_pages(path: str, dpi: int = 250):
                 yield SourcePage(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), _small_rgb(rgb), not has_text, path, number)
         finally:
             document.close()
+        return
+    if ext == '.txt':
+        # Testo semplice: lo rendo in pagine A4 e passa dal solito flusso (pulizia inclusa).
+        raw = Path(path).read_bytes()
+        text = None
+        for encoding in ('utf-8', 'cp1252', 'latin-1'):
+            try:
+                text = raw.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                pass
+        if text is None:
+            text = raw.decode('utf-8', errors='replace')
+        page_w = round(A4_W_PT * dpi / 72)
+        page_h = round(A4_H_PT * dpi / 72)
+        margin = max(8, round(20 * MM * dpi / 72))
+        font_px = max(8, round(11 * dpi / 72))
+        try:
+            font = ImageFont.truetype('C:/Windows/Fonts/arial.ttf', font_px)
+        except OSError:
+            font = ImageFont.load_default(size=font_px)
+        line_h = max(1, round(font_px * 1.5))
+        max_w = page_w - 2 * margin
+        measure = ImageDraw.Draw(Image.new('L', (1, 1)))
+        lines = []
+        for raw_line in (text.splitlines() or ['']):
+            cur = ''
+            for word in raw_line.split(' '):
+                probe = (cur + ' ' + word) if cur else word
+                if not cur or measure.textlength(probe, font=font) <= max_w:
+                    cur = probe
+                else:
+                    lines.append(cur)
+                    cur = word
+            lines.append(cur)
+        per_page = max(1, (page_h - 2 * margin) // line_h)
+        chunks = [lines[i:i + per_page] for i in range(0, len(lines), per_page)] or [[]]
+        for number, page_lines in enumerate(chunks, 1):
+            img = Image.new('RGB', (page_w, page_h), 'white')
+            draw = ImageDraw.Draw(img)
+            y = margin
+            for line in page_lines:
+                draw.text((margin, y), line, fill='black', font=font)
+                y += line_h
+            rgb = np.array(img)
+            yield SourcePage(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), _small_rgb(rgb), False, path, number)
         return
     with Image.open(path) as img:
         frames = [ImageOps.exif_transpose(frame.copy()) for frame in ImageSequence.Iterator(img)] \
