@@ -1,0 +1,71 @@
+name: Release
+
+# Pubblica una versione: Releases -> Draft a new release -> tag "v2.0.0" -> Publish
+# (oppure git tag v2.0.0 && git push origin v2.0.0). Il workflow prova il programma,
+# costruisce la versione portatile con Python dentro e la versione leggera, e le allega.
+
+on:
+  release:
+    types: [published]
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  pacchetti:
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PY_EMBED: "3.11.9"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Versione
+        id: v
+        shell: pwsh
+        run: |
+          $v = python -c "import re;print(re.search(r'VERSION = .([0-9.]+).', open('app.py', encoding='utf-8').read()).group(1))"
+          if ("v$v" -ne "${{ github.ref_name }}") { throw "Il tag ${{ github.ref_name }} non corrisponde alla versione $v di app.py" }
+          "versione=$v" >> $env:GITHUB_OUTPUT
+      - run: python -m pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+      - name: Versione portatile (Python e librerie dentro la cartella)
+        shell: pwsh
+        run: |
+          $v = '${{ steps.v.outputs.versione }}'
+          $dest = "dist\AI_Toner_Saver_Portatile_v$v"
+          $file = @('app.py','engine.py','centro_stampa.py','icona.ico','requirements.txt','README.md','LICENSE',
+                    'AVVIA.bat','INSTALLA_STAMPANTE.bat','DISINSTALLA_STAMPANTE.bat','installa_stampante.ps1',
+                    'disinstalla_stampante.ps1','prova_stampa.ps1','CONTEXT_MENU_INSTALLA.bat','CONTEXT_MENU_RIMUOVI.bat')
+          New-Item -ItemType Directory -Force "$dest\runtime" | Out-Null
+          foreach ($f in $file) { Copy-Item $f $dest }
+          Invoke-WebRequest "https://www.python.org/ftp/python/$env:PY_EMBED/python-$env:PY_EMBED-embed-amd64.zip" -OutFile py.zip
+          Expand-Archive py.zip "$dest\runtime"
+          $pth = Get-ChildItem "$dest\runtime\python*._pth" | Select-Object -First 1
+          Set-Content $pth.FullName -Encoding ascii -Value @((Get-Content $pth.FullName | Where-Object { $_ -notmatch 'import site' }) + 'Lib\site-packages' + '..' + 'import site')
+          python -m pip install --no-compile --target "$dest\runtime\Lib\site-packages" -r requirements.txt
+          & "$dest\runtime\python.exe" -c "import sys, PySide6.QtWidgets, PySide6.QtPrintSupport, fitz, cv2, numpy, PIL, engine, centro_stampa; print('portatile ok', sys.version)"
+          Compress-Archive -Path $dest -DestinationPath "dist\AI_Toner_Saver_Portatile_v$v.zip"
+          $leggera = "dist\AI_Toner_Saver_v$v"
+          New-Item -ItemType Directory -Force $leggera | Out-Null
+          foreach ($f in $file) { Copy-Item $f $leggera }
+          Compress-Archive -Path $leggera -DestinationPath "dist\AI_Toner_Saver_v$v.zip"
+          Get-ChildItem dist\*.zip | Format-Table Name, Length
+      - name: Allega alla release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $zips = Get-ChildItem dist\*.zip | ForEach-Object { $_.FullName }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { gh release upload $tag @zips --clobber }
+          else { gh release create $tag @zips --title "AI Toner Saver $($tag.TrimStart('v'))" --notes "Vedi README: novità della versione." }

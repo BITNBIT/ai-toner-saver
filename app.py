@@ -22,13 +22,15 @@ from PySide6.QtPrintSupport import QPrinter, QPrintDialog, QPrinterInfo
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLayout,
                                QPushButton, QLabel, QFileDialog, QMessageBox, QComboBox, QCheckBox, QSlider,
                                QDoubleSpinBox, QProgressBar, QSplitter, QStatusBar, QDialog, QListWidget,
-                               QListWidgetItem, QAbstractItemView, QMenu, QFrame, QSizePolicy, QToolButton)
+                               QListWidgetItem, QAbstractItemView, QMenu, QFrame, QSizePolicy, QToolButton,
+                               QSystemTrayIcon)
 
+import centro_stampa as cs
 import engine
 from engine import (Settings, SourcePage, PageResult, collect_files, iter_pages, process_page, detect_document,
                     compose_sheets, free_spot, save_pdf_sheets, build_document, LAYOUTS, SUPPORTED, fitz)
 
-VERSION = '1.7.1'
+VERSION = '2.0.0'
 APP_NAME = 'AI Toner Saver ' + VERSION
 APP_DIR = Path(__file__).resolve().parent
 ICON_FILE = APP_DIR / 'icona.ico'
@@ -793,7 +795,13 @@ class MainWindow(QMainWindow):
         self.watch_seen = {}
         self.job_arrived.connect(self._on_job_arrived)
         self._restore_watch()
+        self.profilo = cs.Profilo.carica(self.stored)    # prima della ricezione: i lavori in coda arrivano subito
         self.sink = self._start_job_sink()
+        self.auto_print_sources = {}      # sorgente -> stampa diretta appena pulita (stampante virtuale)
+        self._quitting = False
+        self._tray_hint_shown = False
+        self._make_tray()
+        self._update_print_button()
         if initial:
             self.add_paths(initial)
 
@@ -835,7 +843,10 @@ class MainWindow(QMainWindow):
         self.rot_l_btn.setToolTip('Ruota a sinistra (Ctrl+L)')
         self.rot_r_btn.setToolTip('Ruota a destra (Ctrl+R)')
         self.save_btn = self._button('💾 Salva PDF', self.export_pdf, row, 'good')
-        self.print_btn = self._button('🖨 Stampa', self.print_pages, row, 'good')
+        self.print_btn = self._button('🖨 Stampa', lambda: self.print_pages(), row, 'good')
+        self.center_btn = self._button('🖨 Centro stampa', self.open_print_center, row, 'ghost')
+        self.center_btn.setToolTip('Stampante virtuale, stampanti vere, code di stampa e cosa fare quando '
+                                   'un programma stampa su «AI Toner Saver».')
 
         settings = flow_row(main)
         self.mode = QComboBox()
@@ -1027,7 +1038,8 @@ class MainWindow(QMainWindow):
 
         QShortcut(QKeySequence(QKeySequence.StandardKey.Open), self, self.select_files)
         QShortcut(QKeySequence(QKeySequence.StandardKey.Save), self, self.export_pdf)
-        QShortcut(QKeySequence(QKeySequence.StandardKey.Print), self, self.print_pages)
+        QShortcut(QKeySequence(QKeySequence.StandardKey.Print), self, lambda: self.print_pages())
+        QShortcut(QKeySequence('Ctrl+Shift+P'), self, lambda: self.print_pages(choose=True))
         QShortcut(QKeySequence(Qt.Key.Key_Delete), self.page_list, self.remove_selected)
         QShortcut(QKeySequence('Ctrl+L'), self, lambda: self.rotate_selected(-1))
         QShortcut(QKeySequence('Ctrl+R'), self, lambda: self.rotate_selected(1))
@@ -1425,7 +1437,7 @@ class MainWindow(QMainWindow):
             self.add_paths(paths)
             event.acceptProposedAction()
 
-    def add_paths(self, paths, auto_out=None, restore=None):
+    def add_paths(self, paths, auto_out=None, restore=None, auto_print=False):
         files = collect_files(paths)
         if not files:
             if paths:
@@ -1434,6 +1446,9 @@ class MainWindow(QMainWindow):
         if auto_out:
             for f in files:
                 self.auto_sources[f.lower()] = auto_out
+        if auto_print:
+            for f in files:
+                self.auto_print_sources[f.lower()] = True
         dpi = int(self.dpi.currentText())
         with self.load_lock:
             self.load_queue.extend((f, restore or {}, dpi) for f in files)
@@ -1973,17 +1988,30 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, 'Errore salvataggio', str(exc))
 
-    def print_pages(self):
+    def print_pages(self, choose=False):
+        """Stampa diretta sulla stampante scelta nel Centro stampa; senza una stampante
+        scelta (o con Ctrl+Maiusc+P) si apre la finestra di stampa di Windows."""
         items = self.ordered_included()
         if not items:
             return
+        target = self.profilo.stampante
+        if not choose and target and target in cs.stampanti_qt():
+            sheets = self.make_sheets(items)
+            document = build_document(sheets, [it.result.image for it in items])
+            try:
+                cs.stampa_documento(document, target, self.profilo, titolo='AI Toner Saver - ' + items[0].name)
+                self.statusBar().showMessage(f'{len(sheets)} fogli inviati a {target} '
+                                             f'({self.profilo.copie} copie). Ctrl+Maiusc+P per un\'altra stampante.')
+            except Exception as exc:
+                QMessageBox.critical(self, 'Errore di stampa', str(exc))
+            finally:
+                document.close()
+            return
         printer = QPrinter(QPrinter.PrinterMode.HighResolution)
         printer.setDocName('AI Toner Saver - ' + items[0].name)
-        names = [p.printerName() for p in QPrinterInfo.availablePrinters()]
-        preferred = str(self.stored.value('printer', ''))
-        match = preferred if preferred in names else next(
-            (n for n in names if 'laserjet' in n.lower() and any(m in n.lower() for m in ('m14', 'm15', 'm16', 'm17'))),
-            None)
+        names = cs.stampanti_qt()
+        preferred = target or str(self.stored.value('printer', ''))
+        match = preferred if preferred in names else next((n for n in names if not cs.e_virtuale(n)), None)
         if match:
             printer.setPrinterName(match)
         printer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
@@ -1994,39 +2022,119 @@ class MainWindow(QMainWindow):
         if not printer.isValid():
             QMessageBox.warning(self, 'Stampante non valida', 'Installa/configura la stampante in Windows e riprova.')
             return
+        if printer.printerName() == cs.NOME_VIRTUALE:
+            QMessageBox.warning(self, 'Stampante virtuale', 'Hai scelto «AI Toner Saver» stessa: scegli una '
+                                'stampante vera, altrimenti il foglio tornerebbe qui.')
+            return
         self.stored.setValue('printer', printer.printerName())
-        # Il foglio contiene gia' i suoi margini: si disegna sulla carta intera, cosi' i millimetri
-        # restano veri (sull'area stampabile uscirebbe ridotto e spostato).
         printer.setFullPage(True)
         sheets = self.make_sheets(items)
         document = build_document(sheets, [it.result.image for it in items])
         try:
-            painter = QPainter()
-            if not painter.begin(printer):
-                raise RuntimeError('Il driver non ha accettato il lavoro di stampa.')
-            try:
-                for i, page in enumerate(document):
-                    if i:
-                        printer.newPage()
-                    pix = page.get_pixmap(dpi=300, colorspace=fitz.csGRAY, alpha=False)
-                    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.stride)[:, :pix.width]
-                    if pix.width > pix.height:          # foglio orizzontale su carta verticale
-                        arr = np.rot90(arr, 1)
-                    arr = np.ascontiguousarray(arr)
-                    img = QImage(arr.data, arr.shape[1], arr.shape[0], arr.strides[0],
-                                 QImage.Format.Format_Grayscale8).copy()
-                    rect = printer.paperRect(QPrinter.Unit.DevicePixel)
-                    fit = img.size().scaled(rect.size().toSize(), Qt.AspectRatioMode.KeepAspectRatio)
-                    left = rect.x() + (rect.width() - fit.width()) / 2
-                    top = rect.y() + (rect.height() - fit.height()) / 2
-                    painter.drawImage(QRectF(left, top, fit.width(), fit.height()), img)
-            finally:
-                painter.end()
+            cs.disegna(printer, cs.immagini_documento(document))
             self.statusBar().showMessage(f'{len(sheets)} fogli inviati alla stampante {printer.printerName()}.')
         except Exception as exc:
             QMessageBox.critical(self, 'Errore di stampa', str(exc))
         finally:
             document.close()
+
+    # ---------------------------------------------------------------- centro stampa
+    def open_print_center(self):
+        self.show_window()
+        dialog = cs.CentroStampa(self, self.profilo, APP_DIR, self.sink is not None)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.profilo.salva(self.stored)
+            self._update_print_button()
+            nomi = dict(cs.ARRIVI)
+            self.statusBar().showMessage('Centro stampa: ' + nomi.get(self.profilo.arrivo, ''), 8000)
+
+    def _update_print_button(self):
+        target = self.profilo.stampante
+        if target and target in cs.stampanti_qt():
+            short = target if len(target) <= 22 else target[:20] + '…'
+            self.print_btn.setText('🖨 Stampa su ' + short)
+            self.print_btn.setToolTip(f'Stampa subito su {target}. Ctrl+Maiusc+P per scegliere un\'altra stampante.')
+        else:
+            self.print_btn.setText('🖨 Stampa')
+            self.print_btn.setToolTip('Scegli la stampante. Nel Centro stampa puoi fissarne una per stampare in un clic.')
+
+    def _check_auto_print(self, source):
+        """Stampa virtuale in modalità «pulisci e stampa»: appena tutte le pagine del lavoro
+        sono pulite, vanno dritte sulla stampante vera e lasciano l'elenco."""
+        key = source.lower()
+        if key not in self.auto_print_sources or key not in self.loaded_sources:
+            return
+        group = [self.items[self._uid(r)] for r in range(self.page_list.count())
+                 if self.items[self._uid(r)].src.source.lower() == key]
+        if not group or any(it.result is None and not it.error for it in group):
+            return
+        del self.auto_print_sources[key]
+        printable = [it for it in group if self._included(it)]
+        target = self.profilo.stampante
+        if not printable:
+            self._remove_uids([it.uid for it in group])
+            return
+        sheets = self.make_sheets(printable)
+        document = build_document(sheets, [it.result.image for it in printable])
+        try:
+            cs.stampa_documento(document, target, self.profilo, titolo='AI Toner Saver - ' + Path(source).stem)
+            self._notify('Stampa inviata', f'{len(sheets)} fogli puliti inviati a {target}.')
+            self._remove_uids([it.uid for it in group])
+        except Exception as exc:
+            self._log(f'Stampa automatica {source}: {exc}')
+            self._notify('Stampa non riuscita', f'{exc} Il lavoro resta aperto in anteprima.')
+            self.show_window()
+        finally:
+            document.close()
+
+    # ---------------------------------------------------------------- icona vicino all'orologio
+    def _make_tray(self):
+        self.tray = None
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(QIcon(str(ICON_FILE)), self)
+        tray.setToolTip(APP_NAME + ' · stampante virtuale')
+        menu = QMenu(self)
+        menu.addAction('Apri AI Toner Saver', self.show_window)
+        menu.addAction('Centro stampa…', self.open_print_center)
+        menu.addAction('Stampe ricevute', self.open_received_folder)
+        menu.addSeparator()
+        menu.addAction('Esci', self.quit_app)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._tray_activated)
+        tray.show()
+        self.tray = tray
+
+    def _tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.show_window()
+
+    def _notify(self, title, text):
+        if self.tray is not None:
+            self.tray.showMessage(title, text, QIcon(str(ICON_FILE)), 6000)
+        self.statusBar().showMessage(f'{title}: {text}', 10000)
+
+    def show_window(self):
+        if self.isMinimized() or not self.isVisible():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def open_received_folder(self):
+        folder = self._received_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(folder))
+        except (AttributeError, OSError):
+            self._notify('Stampe ricevute', str(folder))
+
+    def _received_dir(self):
+        return APP_DIR / 'stampante_ricezione'
+
+    def quit_app(self):
+        self._quitting = True
+        self.close()
+        QApplication.quit()
 
     # ---------------------------------------------------------------- cartella automatica
     def _restore_watch(self):
@@ -2069,8 +2177,8 @@ class MainWindow(QMainWindow):
     def receive_job(self, data):
         """Salva un lavoro della stampante virtuale nella cartella automatica.
         Chiamato dal thread di rete: solo file e log, niente GUI."""
-        folder = getattr(self, '_sink_dir', '')
-        out_dir = Path(folder) if folder and Path(folder).is_dir() else APP_DIR / 'stampante_ricezione'
+        folder = getattr(self, '_sink_dir', '') if self.profilo.arrivo == 'anteprima' else ''
+        out_dir = Path(folder) if folder and Path(folder).is_dir() else self._received_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
         target = self._unique(out_dir / (time.strftime('stampante_%Y%m%d_%H%M%S') + '.pdf'))
         tmp = target.with_name(target.stem + '.tmp')
@@ -2131,6 +2239,7 @@ class MainWindow(QMainWindow):
             self.watch_timer.stop()
 
     def _check_auto_export(self, source):
+        self._check_auto_print(source)
         out = self.auto_sources.get(source.lower())
         if not out or source.lower() not in self.loaded_sources:
             return
@@ -2167,12 +2276,28 @@ class MainWindow(QMainWindow):
             self.add_paths(paths)
 
     def _on_job_arrived(self, path):
-        """Lavoro della stampante virtuale arrivato: finestra in primo piano e lavoro
-        in anteprima. Se la cartella automatica e' attiva, il file lo gestisce lei."""
-        if self.isMinimized():
-            self.showNormal()
-        self.raise_()
-        self.activateWindow()
+        """Lavoro della stampante virtuale arrivato. Secondo il Centro stampa: anteprima
+        (finestra in primo piano), pulizia e stampa diretta, oppure inoltro dell'originale."""
+        mode = self.profilo.arrivo
+        target = self.profilo.stampante
+        if mode != 'anteprima' and not (target and target in cs.stampanti_qt()):
+            self._notify('Stampante di uscita non trovata', f'«{target or "nessuna"}» non è disponibile: '
+                         'il lavoro resta in anteprima.')
+            mode = 'anteprima'
+        if mode == 'originale':
+            try:
+                sheets = cs.stampa_pdf(path, target, self.profilo)
+                self._notify('Stampa inoltrata', f'{sheets} pagine inviate a {target} senza modifiche.')
+                return
+            except Exception as exc:
+                self._log(f'Inoltro {path}: {exc}')
+                self._notify('Inoltro non riuscito', f'{exc} Il lavoro resta in anteprima.')
+                mode = 'anteprima'
+        if mode == 'pulisci_stampa':
+            self.add_paths([path], auto_print=True)
+            self._notify('Stampa ricevuta', f'Pulizia in corso, poi va a {target}.')
+            return
+        self.show_window()
         folder = str(self.stored.value('watch_folder', ''))
         gestita = (self.watch_check.isChecked() and folder and Path(folder).is_dir()
                    and str(Path(path).parent).casefold() == str(Path(folder)).casefold())
@@ -2180,6 +2305,19 @@ class MainWindow(QMainWindow):
             self.add_paths([path])
 
     def closeEvent(self, event):
+        stays = (not self._quitting and self.tray is not None and self.profilo.resta_attivo
+                 and self.sink is not None and cs.NOME_VIRTUALE in cs.stampanti_qt())
+        if stays:
+            event.ignore()
+            self.store_settings()
+            self.hide()
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                self._notify('AI Toner Saver resta attivo', 'È vicino all\'orologio, pronto a ricevere le stampe. '
+                             'Per chiuderlo: tasto destro sull\'icona ▸ Esci.')
+            return
+        if self.tray is not None:
+            self.tray.hide()
         if getattr(self, 'sink', None) is not None:
             self.sink.shutdown()
         self.store_settings()
@@ -2218,7 +2356,9 @@ def send_to_running(paths, attempts=1):
 
 def main():
     sys.excepthook = excepthook
-    args = [a for a in sys.argv[1:] if a.strip()]
+    flags = {a.lower() for a in sys.argv[1:] if a.startswith('--')}
+    background = '--sfondo' in flags          # avvio con Windows: solo icona vicino all'orologio
+    args = [a for a in sys.argv[1:] if a.strip() and not a.startswith('--')]
     try:      # senza questo la barra delle applicazioni mostra l'icona di Python
         import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('BITNBIT.AITonerSaver')
@@ -2233,6 +2373,8 @@ def main():
     lock = QLockFile(str(LOCK_DIR / ('.' + SERVER_NAME + '.lock')))
     lock.setStaleLockTime(0)
     if not lock.tryLock(150):
+        if background:
+            return 0                          # e' gia' aperto: non serve una seconda copia
         if send_to_running(args, attempts=24):
             return 0
         lock.removeStaleLockFile()
@@ -2255,7 +2397,14 @@ def main():
                     window.receive_paths([p for p in text.splitlines() if p.strip()])
             sock.readyRead.connect(read)
     server.newConnection.connect(on_connection)
-    window.show()
+    if window.tray is not None:
+        app.setQuitOnLastWindowClosed(False)   # la finestra si nasconde, l'icona resta
+    if background and window.tray is not None:
+        pass
+    elif background:
+        window.showMinimized()
+    else:
+        window.show()
     code = app.exec()
     lock.unlock()
     return code

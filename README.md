@@ -1,6 +1,11 @@
 ![AI Toner Saver: risparmia toner stampando PDF e foto di documenti](.github/copertina.png)
 
-# AI Toner Saver 1.7.1
+# AI Toner Saver 2.0: la stampante del tuo PC che fa risparmiare toner
+
+**Diventa la stampante del PC.** Stampi da qualsiasi programma (Word, browser, PDF, foto) su
+**«AI Toner Saver»**: vedi il foglio, lo pulisci e lo correggi, poi parte sulla stampante vera.
+Da un'unica finestra scegli la stampante, le copie e il fronte/retro, vedi se è pronta o senza
+carta e annulli i lavori in coda: niente più finestre di stampa diverse in ogni programma.
 
 Pulisce PDF e foto di documenti per stampare in bianco e nero consumando meno toner:
 toglie il fondo grigio delle foto, scontorna il foglio, raddrizza e impagina in A4.
@@ -10,14 +15,16 @@ Developed by Vincenzo Ciccarelli | [BITNBIT.COM](https://bitnbit.com)
 
 ☕ Offrimi un caffè: https://buymeacoffee.com/bitnbit · YouTube: https://www.youtube.com/@bitnbit · Sito: https://bitnbit.com
 
-*Cleans up PDFs and phone photos of documents for black-and-white printing with less toner:
+*A virtual printer for Windows: print from any app to "AI Toner Saver", edit and clean the page,
+then send it to your real printer from one print center (printer status, queue, copies, duplex).
+Cleans up PDFs and phone photos of documents for black-and-white printing with less toner:
 automatic page detection and perspective crop, background removal, deskew, A4 layout
 (ID cards at real size). Offline, Windows, Python + PySide6. Interface in Italian.*
 
 ## Download e avvio
 Dalla pagina **[Releases](https://github.com/BITNBIT/ai-toner-saver/releases/latest)** scegli:
 
-**Versione portatile (consigliata)** — `AI_Toner_Saver_Portatile_v1.7.1.zip`
+**Versione portatile (consigliata)** — `AI_Toner_Saver_Portatile_v2.0.0.zip`
 1. Estrai lo zip dove vuoi (anche su una chiavetta USB).
 2. Doppio clic su **AVVIA.bat**. Fatto: Python e librerie sono già dentro, non serve installare nulla
    né internet.
@@ -25,12 +32,42 @@ Dalla pagina **[Releases](https://github.com/BITNBIT/ai-toner-saver/releases/lat
 Vive tutto nella sua cartella: impostazioni (`impostazioni.ini`) ed eventuale registro errori
 restano lì. Per eliminarla basta cancellare la cartella.
 
-**Versione leggera** — `AI_Toner_Saver_v1.7.1.zip` (o pulsante verde **Code ▸ Download ZIP**)
+**Versione leggera** — `AI_Toner_Saver_v2.0.0.zip` (o pulsante verde **Code ▸ Download ZIP**)
 1. Installa [Python 3.11](https://www.python.org/downloads/) (spunta «Add python.exe to PATH»).
 2. Estrai lo zip e fai doppio clic su **AVVIA.bat**. La prima volta scarica le librerie
    (qualche minuto, serve internet), poi si apre subito.
 
-## Novità rispetto alla 1.6
+## Diventa la stampante del PC (novità 2.0)
+1. Doppio clic su **INSTALLA_STAMPANTE.bat**. Rispondi a due domande:
+   - *usarla come stampante predefinita?* **S** = ogni programma stampa già su AI Toner Saver;
+   - *avviarla con Windows?* **S** = resta vicino all'orologio, pronta a ricevere.
+   Windows chiede **una sola volta** il permesso di amministratore, solo per aggiungere la stampante.
+2. Si apre il programma: premi **🖨 Centro stampa** e scegli la tua **stampante vera**.
+3. Da adesso stampi come sempre, da qualsiasi programma. Nel Centro stampa decidi cosa succede:
+   - **Anteprima e aspetta me** (consigliato): il foglio si apre, lo controlli e lo modifichi, poi
+     **🖨 Stampa su …** lo manda in un clic sulla stampante scelta;
+   - **Pulisci e stampa subito**: nessuna finestra, il foglio pulito va dritto alla stampante;
+   - **Inoltra l'originale**: va sulla stampante vera così com'è, anche a colori (per le foto).
+
+**Il Centro stampa** sostituisce i programmini delle stampanti e le finestre di Windows:
+- tutte le tue stampanti con lo **stato vero** (pronta, non in linea, carta esaurita, toner quasi
+  finito, sportello aperto…) e quanti lavori hanno in coda;
+- **coda** di ogni stampante con **Annulla** sul lavoro bloccato;
+- stampante di uscita, **copie**, **fronte/retro**, preferenze del driver e pagina di prova;
+- rendi «AI Toner Saver» la predefinita o avviala con Windows con un clic.
+
+Con la finestra chiusa il programma resta vicino all'orologio (icona): i lavori arrivano lo stesso e
+un avviso ti dice dove sono andati. Per chiuderlo davvero: tasto destro sull'icona ▸ **Esci**.
+Ctrl+Maiusc+P apre ancora la finestra di stampa classica, per scegliere un'altra stampante al volo.
+
+Come funziona dentro: la stampante usa il driver PDF già integrato in Windows (nessun download,
+nessuna firma digitale) su una porta locale **127.0.0.1:9100**, mai in rete. Se il programma è
+chiuso i lavori restano in coda in Windows e arrivano all'avvio successivo, non si perdono.
+**DISINSTALLA_STAMPANTE.bat** toglie stampante, porta e avvio automatico.
+La prova completa (installazione, stampa da Windows, ricezione nel programma) gira su Windows
+in [GitHub Actions](https://github.com/BITNBIT/ai-toner-saver/actions) a ogni modifica.
+
+## Novità della 1.7
 - **Tanti file insieme**: selezione multipla, intere cartelle, trascinamento nella finestra,
   PDF multipagina e TIFF multipagina. Elenco pagine con miniature: trascina per riordinare,
   togli la spunta per non stampare una pagina.
@@ -72,29 +109,8 @@ restano lì. Per eliminarla basta cancellare la cartella.
    - collegamento sul Desktop.
    **CONTEXT_MENU_RIMUOVI.bat** toglie tutto.
 
-## Stampante virtuale (facoltativa)
-**installa_elevata.bat** (una sola volta, chiede conferma di amministratore) aggiunge nelle
-stampanti di Windows **AI Toner Saver**. Poi, da qualsiasi programma (Word, browser, Blocco note…):
-
-1. fai Stampa e scegli **AI Toner Saver**; il documento arriva nell'app, che si porta in primo
-   piano con l'anteprima (anche i .txt).
-2. controlli e modifichi le pagine come sempre.
-3. stampi il risultato sulla tua stampante vera: l'app non stampa mai da sola, confermi sempre tu.
-
-La stampante usa il driver PDF già integrato in Windows (nessun download, nessuna firma digitale)
-e una porta locale **127.0.0.1:9100**, mai in rete: se l'app è chiusa i lavori restano in coda
-in Windows e arrivano all'avvio successivo, non si perdono.
-
-Per il flusso completo attiva la **Cartella automatica** (nel pannello dell'app): i lavori
-arrivano lì e vengono puliti da soli nella sottocartella «Puliti». Senza cartella automatica i
-lavori finiscono in `stampante_ricezione` nella cartella del programma e restano in anteprima.
-
-**disinstalla_elevata.bat** rimuove stampante e porta. Limitazioni: provata su Windows 11
-(non ancora su Windows 10); il driver PDF di Windows rende il documento in un'immagine PDF, poi
-è AI Toner Saver a pulirlo.
-
 ## Scorciatoie
-Ctrl+O aggiungi file · Ctrl+S salva PDF · Ctrl+P stampa · Ctrl+B bordi ·
+Ctrl+O aggiungi file · Ctrl+S salva PDF · Ctrl+P stampa · Ctrl+Maiusc+P stampa su un'altra stampante · Ctrl+B bordi ·
 Ctrl+L / Ctrl+R ruota · Ctrl+D duplica · Canc elimina pagina · Ctrl+Z annulla.
 
 ## Da sapere
@@ -107,6 +123,13 @@ Ctrl+L / Ctrl+R ruota · Ctrl+D duplica · Canc elimina pagina · Ctrl+Z annulla
   non può essere ricostruito.
 - In caso di errore i dettagli sono in `errori.log` nella cartella (versione portatile) oppure in
   `%LOCALAPPDATA%\AITonerSaver\errori.log` (versione leggera).
-- L'integrazione con Windows (menu del tasto destro, «Invia a», collegamento sul Desktop) è l'unica
-  cosa che scrive fuori dalla cartella, e solo se lanci CONTEXT_MENU_INSTALLA.bat.
+- Scrivono fuori dalla cartella solo l'integrazione con Windows (CONTEXT_MENU_INSTALLA.bat: menu del
+  tasto destro, «Invia a», collegamento sul Desktop) e la stampante (INSTALLA_STAMPANTE.bat:
+  stampante e porta, stampante predefinita, collegamento in Esecuzione automatica). Ognuna ha il suo
+  file per toglierla.
 - Nella stampa scegli A4 e scala 100% nel driver della stampante.
+
+**Parole chiave / Keywords:** stampante virtuale Windows, risparmiare toner, stampare in bianco e nero,
+pulire scansioni, foto documento da stampare, carta d'identità a grandezza reale, gestire stampanti
+Windows, coda di stampa, annullare stampa bloccata, stampante predefinita, virtual printer Windows 11,
+save toner, print PDF black and white, printer queue manager.

@@ -28,7 +28,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
  "foreach($p in @([Environment]::GetFolderPath('SendTo'), [Environment]::GetFolderPath('Desktop'))){" ^
  " $l=$s.CreateShortcut((Join-Path $p 'AI Toner Saver.lnk'));" ^
  " $l.TargetPath='%VPYW%'; $l.Arguments='\"%APP%\"'; $l.WorkingDirectory='%~dp0';" ^
- " $l.IconLocation='%ICO%'; $l.Description='AI Toner Saver 1.7'; $l.Save() }"
+ " $l.IconLocation='%ICO%'; $l.Description='AI Toner Saver'; $l.Save() }"
 
 echo.
 echo Fatto. Ora puoi:

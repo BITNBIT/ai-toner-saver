@@ -6,3 +6,6 @@ __pycache__/
 impostazioni.ini
 errori.log
 .*.lock
+stampante_ricezione/
+*.log
+dist/
