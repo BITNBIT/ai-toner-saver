@@ -227,3 +227,16 @@ class StampanteVirtuale(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
+
+
+class TestAggiornamenti(unittest.TestCase):
+    def test_confronto_versioni(self):
+        self.assertTrue(cs.piu_nuova('2.1.0', '2.0.0'))
+        self.assertTrue(cs.piu_nuova('v3', '2.9.9'))
+        self.assertFalse(cs.piu_nuova('2.0.0', '2.0.0'))
+        self.assertFalse(cs.piu_nuova('2.0.9', '2.1.0'))
+        self.assertFalse(cs.piu_nuova('', '2.1.0'))
+
+    def test_nessun_controllo_automatico(self):
+        testo = (BASE / 'app.py').read_text(encoding='utf-8')
+        self.assertNotIn('ultima_versione', testo)    # parte solo dal pulsante del Centro stampa

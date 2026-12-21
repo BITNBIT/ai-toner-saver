@@ -9,7 +9,7 @@ carta e annulli i lavori in coda: niente più finestre di stampa diverse in ogni
 
 Pulisce PDF e foto di documenti per stampare in bianco e nero consumando meno toner:
 toglie il fondo grigio delle foto, scontorna il foglio, raddrizza e impagina in A4.
-Funziona tutto offline, sul computer. Per Windows 10/11, con qualsiasi stampante.
+Funziona tutto offline, sul computer (l'unico collegamento è il pulsante «Cerca aggiornamenti» del Centro stampa, solo quando lo premi). Per Windows 10/11, con qualsiasi stampante.
 
 Developed by Vincenzo Ciccarelli | [BITNBIT.COM](https://bitnbit.com)
 
@@ -24,7 +24,7 @@ automatic page detection and perspective crop, background removal, deskew, A4 la
 ## Download e avvio
 Dalla pagina **[Releases](https://github.com/BITNBIT/ai-toner-saver/releases/latest)** scegli:
 
-**Versione portatile (consigliata)** — `AI_Toner_Saver_Portatile_v2.0.0.zip`
+**Versione portatile (consigliata)** — `AI_Toner_Saver_Portatile_v2.1.0.zip`
 1. Estrai lo zip dove vuoi (anche su una chiavetta USB).
 2. Doppio clic su **AVVIA.bat**. Fatto: Python e librerie sono già dentro, non serve installare nulla
    né internet.
@@ -32,7 +32,7 @@ Dalla pagina **[Releases](https://github.com/BITNBIT/ai-toner-saver/releases/lat
 Vive tutto nella sua cartella: impostazioni (`impostazioni.ini`) ed eventuale registro errori
 restano lì. Per eliminarla basta cancellare la cartella.
 
-**Versione leggera** — `AI_Toner_Saver_v2.0.0.zip` (o pulsante verde **Code ▸ Download ZIP**)
+**Versione leggera** — `AI_Toner_Saver_v2.1.0.zip` (o pulsante verde **Code ▸ Download ZIP**)
 1. Installa [Python 3.11](https://www.python.org/downloads/) (spunta «Add python.exe to PATH»).
 2. Estrai lo zip e fai doppio clic su **AVVIA.bat**. La prima volta scarica le librerie
    (qualche minuto, serve internet), poi si apre subito.

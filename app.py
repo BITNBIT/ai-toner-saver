@@ -30,7 +30,8 @@ import engine
 from engine import (Settings, SourcePage, PageResult, collect_files, iter_pages, process_page, detect_document,
                     compose_sheets, free_spot, save_pdf_sheets, build_document, LAYOUTS, SUPPORTED, fitz)
 
-VERSION = '2.0.0'
+VERSION = '2.1.0'
+cs.VERSIONE_APP = VERSION
 APP_NAME = 'AI Toner Saver ' + VERSION
 APP_DIR = Path(__file__).resolve().parent
 ICON_FILE = APP_DIR / 'icona.ico'

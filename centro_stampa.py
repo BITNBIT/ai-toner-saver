@@ -27,6 +27,8 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, Q
                                QSpinBox, QCheckBox, QRadioButton, QButtonGroup, QMessageBox, QWidget)
 
 NOME_VIRTUALE = 'AI Toner Saver'
+VERSIONE_APP = ''                     # impostata da app.py
+PAGINA_RELEASE = 'https://github.com/BITNBIT/ai-toner-saver/releases/latest'
 WINDOWS = sys.platform == 'win32'
 NO_FINESTRA = 0x08000000 if WINDOWS else 0          # CREATE_NO_WINDOW: niente finestre nere
 
@@ -343,6 +345,27 @@ def in_sfondo(funzione, al_termine):
     return ponte
 
 
+def _numeri_versione(testo):
+    import re
+    m = re.match(r'^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?', str(testo or ''))
+    return tuple(int(x or 0) for x in m.groups()) if m else None
+
+
+def piu_nuova(candidata, attuale) -> bool:
+    a, b = _numeri_versione(candidata), _numeri_versione(attuale)
+    return bool(a and b and a > b)
+
+
+def ultima_versione(timeout=12) -> str:
+    """Solo quando l'utente preme «Cerca aggiornamenti»: legge la pagina pubblica delle release."""
+    import urllib.request
+    req = urllib.request.Request('https://api.github.com/repos/BITNBIT/ai-toner-saver/releases/latest',
+                                 headers={'User-Agent': f'AI-Toner-Saver/{VERSIONE_APP}',
+                                          'Accept': 'application/vnd.github+json'})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return str(json.loads(r.read(500_000).decode('utf-8')).get('tag_name', '')).lstrip('vV')
+
+
 class CodaDialog(QDialog):
     def __init__(self, nome, parent=None):
         super().__init__(parent)
@@ -503,6 +526,10 @@ class CentroStampa(QDialog):
         v.addWidget(g)
 
         fondo = QHBoxLayout()
+        self.b_aggiorna = self._bottone('⟳ Cerca aggiornamenti', self.cerca_aggiornamenti)
+        self.b_aggiorna.setToolTip('Controlla su GitHub se c\'è una versione nuova. Parte solo quando lo premi: '
+                                   'i tuoi documenti non escono mai dal PC.')
+        fondo.addWidget(self.b_aggiorna)
         fondo.addStretch(1)
         ok = QPushButton('Salva e chiudi')
         ok.setObjectName('good')
@@ -633,6 +660,27 @@ class CentroStampa(QDialog):
             self.c_avvio.blockSignals(False)
 
     # ---------------------------------------------------------------- chiusura
+    def cerca_aggiornamenti(self):
+        self.b_aggiorna.setEnabled(False)
+        self.b_aggiorna.setText('⟳ Controllo…')
+        self._ponte_agg = in_sfondo(ultima_versione, self._esito_aggiornamenti)
+
+    def _esito_aggiornamenti(self, versione, errore):
+        self.b_aggiorna.setEnabled(True)
+        self.b_aggiorna.setText('⟳ Cerca aggiornamenti')
+        if errore:
+            QMessageBox.information(self, 'Aggiornamenti', 'GitHub non raggiungibile adesso. Riprova più tardi.')
+        elif piu_nuova(versione, VERSIONE_APP):
+            r = QMessageBox.question(self, 'Aggiornamenti',
+                                     f'È uscita la versione {versione} (hai la {VERSIONE_APP}).\n'
+                                     'Apro la pagina di download?')
+            if r == QMessageBox.StandardButton.Yes:
+                from PySide6.QtCore import QUrl
+                from PySide6.QtGui import QDesktopServices
+                QDesktopServices.openUrl(QUrl(PAGINA_RELEASE))
+        else:
+            QMessageBox.information(self, 'Aggiornamenti', f'Hai già la versione più recente ({VERSIONE_APP}).')
+
     def accept(self):
         p = self.profilo
         p.stampante = self.uscita.currentData() or ''
